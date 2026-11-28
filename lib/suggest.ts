@@ -59,6 +59,8 @@ export const MAX_CANDIDATES = 4_000;
 export const MAX_FREQUENCY_SAMPLE = 20_000;
 /** Comparisons between breaths. Small enough that no single tick is visible. */
 export const YIELD_EVERY = 200;
+/** Prompts normalized between breaths while counting spellings. */
+export const FREQUENCY_YIELD_EVERY = 500;
 /**
  * Two prompts whose lengths differ by more than this ratio can never clear any
  * useful threshold (see {@link similarityOf}), so the clusterer only ever
@@ -132,17 +134,25 @@ export function stripFiller(text: string): string {
   return out || text.trim();
 }
 
-const trigramCache = new Map<string, Set<string>>();
+/**
+ * Trigram sets already built during one mining or filter pass. Each pass owns
+ * its cache and drops it when it returns, so the sets are garbage the moment
+ * the pass is done; a module-level cache kept up to 20,000 of them alive in
+ * the server for as long as the plugin ran.
+ */
+export type TrigramCache = Map<string, Set<string>>;
 
-function trigrams(value: string): Set<string> {
-  const cached = trigramCache.get(value);
+export function createTrigramCache(): TrigramCache {
+  return new Map();
+}
+
+function trigrams(value: string, cache?: TrigramCache): Set<string> {
+  const cached = cache?.get(value);
   if (cached) return cached;
   const padded = `  ${value} `;
   const out = new Set<string>();
   for (let i = 0; i < padded.length - 2; i += 1) out.add(padded.slice(i, i + 3));
-  // Bounded so a long session cannot grow this without limit.
-  if (trigramCache.size > 20_000) trigramCache.clear();
-  trigramCache.set(value, out);
+  cache?.set(value, out);
   return out;
 }
 
@@ -203,7 +213,7 @@ export interface Prepared {
 /** Long prompts have plenty of exact words; fuzzy matching them is wasted work. */
 const FUZZY_WORD_CAP = 80;
 
-export function prepare(normalized: string): Prepared {
+export function prepare(normalized: string, cache?: TrigramCache): Prepared {
   const words = [...new Set(normalized.split(" ").filter(Boolean))];
   const heads = new Map<string, string[]>();
   for (const word of words) {
@@ -212,7 +222,7 @@ export function prepare(normalized: string): Prepared {
     if (bucket) bucket.push(word);
     else heads.set(head, [word]);
   }
-  return { normalized, words, wordSet: new Set(words), heads, tri: trigrams(normalized) };
+  return { normalized, words, wordSet: new Set(words), heads, tri: trigrams(normalized, cache) };
 }
 
 function exactJaccard(a: Prepared, b: Prepared): number {
@@ -391,9 +401,15 @@ export function titleFor(body: string): string {
  * without a dictionary: the user writes "issues" far more often than "issus",
  * so the corpus itself says which spelling of a cluster is the intended one.
  */
-export function wordFrequency(prompts: HistoryPrompt[]): Map<string, number> {
+export async function wordFrequency(
+  prompts: HistoryPrompt[],
+  options: { yieldEvery?: number } = {},
+): Promise<Map<string, number>> {
+  const yieldEvery = options.yieldEvery ?? FREQUENCY_YIELD_EVERY;
   const counts = new Map<string, number>();
-  for (const prompt of prompts) {
+  for (const [index, prompt] of prompts.entries()) {
+    // Normalizing 20,000 prompts in one go is a visible block of the server.
+    if (yieldEvery > 0 && index > 0 && index % yieldEvery === 0) await yieldToLoop();
     for (const word of normalize(prompt.text).split(" ")) {
       if (word) counts.set(word, (counts.get(word) ?? 0) + 1);
     }
@@ -489,9 +505,10 @@ function lowerBound(entries: OpenCluster[], length: number): number {
 export async function clusterPrompts(
   prompts: HistoryPrompt[],
   threshold = CLUSTER_THRESHOLD,
-  options: { yieldEvery?: number } = {},
+  options: { yieldEvery?: number; trigramCache?: TrigramCache } = {},
 ): Promise<Cluster[]> {
   const yieldEvery = options.yieldEvery ?? YIELD_EVERY;
+  const trigramCache = options.trigramCache ?? createTrigramCache();
   const groups = new Map<string, ClusterMember[]>();
   const order: string[] = [];
   for (const prompt of prompts) {
@@ -515,7 +532,7 @@ export async function clusterPrompts(
     processed += 1;
 
     const members = groups.get(normalized) ?? [];
-    const prepared = prepare(normalized);
+    const prepared = prepare(normalized, trigramCache);
     const length = normalized.length;
 
     // Only centroids whose length is within the ratio floor can score above 0.
@@ -558,6 +575,8 @@ export interface FilterOptions {
   /** Suggestion keys the user dismissed. */
   dismissedKeys?: string[];
   limit?: number;
+  /** Reuse trigram sets built earlier in the same pass. */
+  trigramCache?: TrigramCache;
 }
 
 /**
@@ -570,13 +589,14 @@ export function filterSuggestions(
   options: FilterOptions = {},
 ): Suggestion[] {
   const { existingBodies = [], dismissedKeys = [], limit = 8 } = options;
+  const trigramCache = options.trigramCache ?? createTrigramCache();
   const dismissed = new Set(dismissedKeys);
-  const existing = existingBodies.map((body) => prepare(stripFiller(normalize(body))));
+  const existing = existingBodies.map((body) => prepare(stripFiller(normalize(body)), trigramCache));
 
   return suggestions
     .filter((suggestion) => {
       if (dismissed.has(suggestion.key)) return false;
-      const body = prepare(stripFiller(normalize(suggestion.body)));
+      const body = prepare(stripFiller(normalize(suggestion.body)), trigramCache);
       return !existing.some(
         (other) => similarityOf(body, other, COVERED_THRESHOLD) >= COVERED_THRESHOLD,
       );
@@ -633,15 +653,20 @@ export async function suggestSnippets(
   // Frequencies come from the unfiltered history — the more evidence about how
   // this user spells things, the better — but sampled, because normalizing six
   // figures of prompts is itself a visible block.
-  const frequency = wordFrequency(
+  const frequency = await wordFrequency(
     history.length > MAX_FREQUENCY_SAMPLE
       ? history.slice(-MAX_FREQUENCY_SAMPLE)
       : history,
+    { yieldEvery: yieldEvery > 0 ? FREQUENCY_YIELD_EVERY : 0 },
   );
 
+  // One cache for this whole run, shared by clustering and filtering, and
+  // released with the run.
+  const trigramCache = createTrigramCache();
   const suggestions: Suggestion[] = [];
   for (const cluster of await clusterPrompts(candidates, CLUSTER_THRESHOLD, {
     yieldEvery,
+    trigramCache,
   })) {
     if (cluster.members.length < minCount) continue;
 
@@ -681,6 +706,7 @@ export async function suggestSnippets(
       existingBodies,
       dismissedKeys,
       limit,
+      trigramCache,
     }),
     analyzed: history.length,
     considered: candidates.length,

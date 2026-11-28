@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { installTestPluginRuntime } from "@get-bb/plugin-sdk/testing/app";
 import { FillInDialog, PromptEditor, SnippetEditor, type SnippetDraft } from "./dialogs";
+
+beforeAll(() => {
+  installTestPluginRuntime();
+});
 import type { PromptDto, Rpc } from "./shared";
 
 // Every phrase here is invented demo text.

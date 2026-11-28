@@ -1,0 +1,41 @@
+# Typecheck and test every push to main and every pull request. This repo is
+# public, so GitHub's standard hosted Ubuntu runner costs nothing.
+# `npm run build` is not here: it needs the bb CLI (`bb plugin build`), which
+# the runner does not have. Releases build on a machine with bb.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Public SDK scan
+        run: npx vitest run public-sdk.test.ts

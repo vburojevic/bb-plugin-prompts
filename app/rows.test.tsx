@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { installTestPluginRuntime } from "@get-bb/plugin-sdk/testing/app";
 import { PromptRow, SnippetRow, UsedPromptRow, type PromptRowActions, type SnippetRowActions } from "./rows";
+
+beforeAll(() => {
+  installTestPluginRuntime();
+});
 import { queueTargets } from "./queue-target";
 import type { PromptDto, SnippetDto } from "./shared";
 import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";

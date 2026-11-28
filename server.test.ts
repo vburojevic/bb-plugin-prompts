@@ -2,23 +2,200 @@
 // lifecycle, the native-queue bridge, the CLI, and the agent tools.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
+import {
+  createFakePluginHost,
+  makePluginAgentConfigurationContext,
+  makeThreadResponse,
+} from "@get-bb/plugin-sdk/testing";
+import type { PluginCliContext, PluginThreadEventName, PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
 import plugin, { AGENT_SKILLS } from "./server";
-import { createFakeHost, type FakeHarness } from "./lib/test-host";
+import type { Signal } from "./lib/operations";
 
-function idleEvent(harness: FakeHarness, threadId: string) {
-  return { thread: harness.addThread({ id: threadId }), lastAssistantText: null };
+type Thread = ReturnType<typeof makeThreadResponse>;
+
+interface QueuedMessage {
+  id: string;
+  content: { type: string; text?: string }[];
+  updatedAt: number;
 }
 
-async function setup(options?: Parameters<typeof createFakeHost>[0]) {
-  const { bb, harness } = createFakeHost(options);
+interface SetupOptions {
+  settings?: Record<string, string>;
+  /** Reject `threads.send` with this message instead of recording it. */
+  sendError?: string | null;
+}
+
+/**
+ * The SDK's fake host drives server.ts; the world behind `bb.sdk` (threads,
+ * bb's native queue, prompt history, sends) is the small state below.
+ */
+async function setup(options: SetupOptions = {}) {
+  const threads = new Map<string, Thread>();
+  const queued = new Map<string, QueuedMessage[]>();
+  const sends: { threadId: string; text: string }[] = [];
+  const promptHistory = new Map<string, unknown[]>();
+  const projects: { id: string; name: string }[] = [];
+  const sendError = options.sendError ?? null;
+  /** Threads whose sends wait until the test releases them. */
+  const sendGates = new Map<string, Promise<void>>();
+
+  function threadOf(threadId: string): Thread {
+    const thread = threads.get(threadId);
+    if (!thread) throw new Error(`No thread ${threadId}`);
+    return thread;
+  }
+  function queueOf(threadId: string): QueuedMessage[] {
+    const list = queued.get(threadId) ?? [];
+    queued.set(threadId, list);
+    return list;
+  }
+  const textOf = (parts: readonly { text?: string }[]) =>
+    parts.map((part) => part.text ?? "").join("\n");
+
+  const { bb, harness: host } = createFakePluginHost({
+    pluginId: "prompts",
+    settings: options.settings,
+    agentSkillIds: ["prompt-queue"],
+    sdk: {
+      threads: {
+        send: async ({ threadId, input }) => {
+          if (sendError !== null) throw new Error(sendError);
+          threadOf(threadId);
+          await sendGates.get(threadId);
+          sends.push({ threadId, text: textOf(input as { text?: string }[]) });
+          return { id: "msg" };
+        },
+        get: async ({ threadId }) => threadOf(threadId),
+        list: async ({ limit } = {}) => [...threads.values()].slice(0, limit ?? 100),
+        promptHistory: async ({ threadId }) => promptHistory.get(`thread:${threadId}`) ?? [],
+        queuedMessages: {
+          list: async ({ threadId }) => {
+            threadOf(threadId);
+            return queueOf(threadId);
+          },
+          create: async ({ threadId, input }) => {
+            const list = queueOf(threadId);
+            list.push({
+              id: `qm_${list.length + 1}`,
+              content: input as QueuedMessage["content"],
+              updatedAt: 1,
+            });
+            return { id: `qm_${list.length}` };
+          },
+          delete: async ({ threadId, queuedMessageId }) => {
+            const list = queueOf(threadId);
+            const index = list.findIndex((message) => message.id === queuedMessageId);
+            if (index < 0) throw new Error("no such queued message");
+            list.splice(index, 1);
+          },
+          send: async ({ threadId, queuedMessageId }) => {
+            const list = queueOf(threadId);
+            const index = list.findIndex((message) => message.id === queuedMessageId);
+            if (index < 0) throw new Error("no such queued message");
+            const [message] = list.splice(index, 1);
+            sends.push({ threadId, text: textOf(message!.content) });
+          },
+        },
+      },
+      projects: {
+        list: async () => projects,
+        promptHistory: async ({ projectId }) => promptHistory.get(`project:${projectId}`) ?? [],
+      },
+    },
+  });
+
+  let signalMark = 0;
+  const harness = {
+    host,
+    /** The plugin's own database, as the factory opened it. */
+    db: () => bb.storage.database(),
+    /** Hold every send to one thread until the returned release is called. */
+    holdSends(threadId: string): () => void {
+      let release = () => {};
+      sendGates.set(threadId, new Promise<void>((resolve) => (release = resolve)));
+      return () => {
+        sendGates.delete(threadId);
+        release();
+      };
+    },
+    sends,
+    queued,
+    /** Every realtime signal since the last `clearSignals`, oldest first. */
+    get signals(): Signal[] {
+      return host.inspection.realtimeSignals.slice(signalMark).map((entry) => entry.payload as Signal);
+    },
+    clearSignals() {
+      signalMark = host.inspection.realtimeSignals.length;
+    },
+    addThread(thread: Partial<Thread> & { id: string }): Thread {
+      const full = makeThreadResponse({ projectId: "prj_1", title: thread.id, status: "idle", ...thread });
+      threads.set(full.id, full);
+      return full;
+    },
+    addProject(project: { id: string; name: string }) {
+      projects.push(project);
+    },
+    setPromptHistory(key: string, entries: unknown[]) {
+      promptHistory.set(key, entries);
+    },
+    async callRpc<T = unknown>(method: string, input: unknown): Promise<T> {
+      return (await host.behavior.callRpc(method, input)) as T;
+    },
+    async emit<E extends PluginThreadEventName>(event: E, payload: PluginThreadEventPayloads[E]) {
+      const { errors } = await host.behavior.emitThreadEvent(event, payload);
+      if (errors.length > 0) throw errors[0];
+    },
+    runSchedule: (name: string) => host.behavior.runSchedule(name),
+    runCli: (argv: string[], ctx: PluginCliContext = {}) => host.behavior.runCli(argv, ctx),
+    callTool: (name: string, input: unknown, ctx: { threadId?: string; projectId?: string } = {}) =>
+      host.behavior.callAgentTool(name, input, ctx),
+    /**
+     * bb always names a thread, and the fake host fills one in, so the tools'
+     * own no-thread guard is reachable only through the registration itself.
+     */
+    async callToolWithoutThread(name: string, input: unknown) {
+      const tool = host.inspection.registrations.agentTools.find((entry) => entry.name === name);
+      if (!tool) throw new Error(`No tool ${name}`);
+      const parsed = tool.parse(input);
+      if (!parsed.ok) throw new Error(parsed.error);
+      return tool.execute(parsed.value, {
+        signal: new AbortController().signal,
+      } as unknown as Parameters<typeof tool.execute>[1]);
+    },
+    toolNames: () => host.inspection.registrations.agentTools.map((tool) => tool.name),
+    mention(id: string) {
+      const provider = host.inspection.registrations.mentionProviders.find((entry) => entry.id === id);
+      if (!provider) throw new Error(`No mention provider ${id}`);
+      return provider;
+    },
+    instructionsFor(ctx: { threadId: string; projectId: string }) {
+      return host.inspection.registrations.instructionProvider?.(ctx) ?? null;
+    },
+    /** What bb would offer an agent: the tools and skills configure() selects. */
+    async agentSelection() {
+      const { tools, skills } = await host.behavior.resolveAgentConfiguration(
+        makePluginAgentConfigurationContext(),
+      );
+      return { tools: tools.map((tool) => tool.name), skills };
+    },
+    setSettings: (values: Record<string, string>) => host.behavior.setSettings(values),
+    dispose: () => host.lifecycle.dispose(),
+  };
+
   harness.addThread({ id: "t1", projectId: "prj_1", title: "Fix the flaky test" });
   harness.addThread({ id: "t2", projectId: "prj_1", title: "Other thread" });
   harness.addProject({ id: "prj_1", name: "Acme Storefront" });
-  plugin(bb);
+  await plugin(bb);
   // The factory reads settings asynchronously; let that land before asserting
-  // on anything that depends on them.
-  await Promise.resolve();
+  // on anything that depends on them. Microtasks only: some suites fake timers.
+  for (let tick = 0; tick < 10; tick += 1) await Promise.resolve();
   return harness;
+}
+
+type FakeHarness = Awaited<ReturnType<typeof setup>>;
+
+function idleEvent(harness: FakeHarness, threadId: string) {
+  return { thread: harness.addThread({ id: threadId }), lastAssistantText: null };
 }
 
 describe("queueing", () => {
@@ -96,7 +273,7 @@ describe("queueing", () => {
       threadId: "t1",
       projectId: "prj_1",
     });
-    let listed = await harness.callRpc<{ threadPrompts: unknown[] }>("listPrompts", {
+    let listed = await harness.callRpc<{ threadPrompts: unknown[]; projectPrompts: unknown[] }>("listPrompts", {
       threadId: "t1",
       projectId: "prj_1",
     });
@@ -152,7 +329,7 @@ describe("auto-send on idle", () => {
   it("waits out the idle delay, then sends", async () => {
     const harness = await setup({ settings: { autoSendDelaySeconds: "20" } });
     await armed(harness);
-    harness.emit("thread.idle", idleEvent(harness, "t1"));
+    await harness.emit("thread.idle", idleEvent(harness, "t1"));
     expect(harness.sends).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(harness.sends).toEqual([{ threadId: "t1", text: "follow-up" }]);
@@ -167,9 +344,9 @@ describe("auto-send on idle", () => {
   it("never fires after the thread goes active again", async () => {
     const harness = await setup({ settings: { autoSendDelaySeconds: "20" } });
     await armed(harness);
-    harness.emit("thread.idle", idleEvent(harness, "t1"));
+    await harness.emit("thread.idle", idleEvent(harness, "t1"));
     // The user answers immediately.
-    harness.emit("thread.active", { thread: harness.addThread({ id: "t1" }) });
+    await harness.emit("thread.active", { thread: harness.addThread({ id: "t1" }) });
     await vi.advanceTimersByTimeAsync(120_000);
     expect(harness.sends).toHaveLength(0);
   });
@@ -190,10 +367,10 @@ describe("auto-send on idle", () => {
       projectId: "prj_1",
       autoSend: true,
     });
-    harness.emit("thread.idle", idleEvent(harness, "t1"));
+    await harness.emit("thread.idle", idleEvent(harness, "t1"));
     await vi.advanceTimersByTimeAsync(10);
     expect(harness.sends.map((send) => send.text)).toEqual(["first"]);
-    harness.emit("thread.idle", idleEvent(harness, "t1"));
+    await harness.emit("thread.idle", idleEvent(harness, "t1"));
     await vi.advanceTimersByTimeAsync(10);
     expect(harness.sends.map((send) => send.text)).toEqual(["first", "second"]);
   });
@@ -202,7 +379,7 @@ describe("auto-send on idle", () => {
     const harness = await setup({ settings: { autoSendDelaySeconds: "0" } });
     await armed(harness);
     await harness.callRpc("setPaused", { threadId: "t1", paused: true });
-    harness.emit("thread.idle", idleEvent(harness, "t1"));
+    await harness.emit("thread.idle", idleEvent(harness, "t1"));
     await vi.advanceTimersByTimeAsync(1_000);
     expect(harness.sends).toHaveLength(0);
   });
@@ -213,7 +390,7 @@ describe("auto-send on idle", () => {
       sendError: "provider exploded",
     });
     await armed(harness);
-    harness.emit("thread.idle", idleEvent(harness, "t1"));
+    await harness.emit("thread.idle", idleEvent(harness, "t1"));
     await vi.advanceTimersByTimeAsync(10);
     const listed = await harness.callRpc<{
       threadPrompts: { lastError: string | null; status: string }[];
@@ -227,9 +404,9 @@ describe("auto-send on idle", () => {
 
   it("stays quiet for threads it holds nothing for", async () => {
     const harness = await setup();
-    harness.signals.length = 0;
-    harness.emit("thread.idle", idleEvent(harness, "t2"));
-    harness.emit("thread.active", { thread: harness.addThread({ id: "t2" }) });
+    harness.clearSignals();
+    await harness.emit("thread.idle", idleEvent(harness, "t2"));
+    await harness.emit("thread.active", { thread: harness.addThread({ id: "t2" }) });
     // A publish per lifecycle transition is what made every open panel refetch
     // continuously while any agent was working.
     expect(harness.signals).toHaveLength(0);
@@ -239,7 +416,7 @@ describe("auto-send on idle", () => {
     const harness = await setup({ settings: { autoSendDelaySeconds: "600" } });
     await harness.setSettings({ autoSendDelaySeconds: "1" });
     await armed(harness);
-    harness.emit("thread.idle", idleEvent(harness, "t1"));
+    await harness.emit("thread.idle", idleEvent(harness, "t1"));
     await vi.advanceTimersByTimeAsync(1_000);
     expect(harness.sends).toHaveLength(1);
   });
@@ -247,8 +424,8 @@ describe("auto-send on idle", () => {
   it("clears pending timers on dispose", async () => {
     const harness = await setup({ settings: { autoSendDelaySeconds: "5" } });
     await armed(harness);
-    harness.emit("thread.idle", idleEvent(harness, "t1"));
-    harness.dispose();
+    await harness.emit("thread.idle", idleEvent(harness, "t1"));
+    await harness.dispose();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(harness.sends).toHaveLength(0);
   });
@@ -264,7 +441,7 @@ describe("thread lifecycle", () => {
       projectId: "prj_1",
       autoSend: true,
     });
-    harness.emit("thread.archived", {
+    await harness.emit("thread.archived", {
       thread: harness.addThread({ id: "t1", title: "Fix the flaky test" }),
     });
     await Promise.resolve();
@@ -288,7 +465,7 @@ describe("thread lifecycle", () => {
       projectId: "prj_1",
       autoSend: false,
     });
-    harness.emit("thread.deleted", { thread: harness.addThread({ id: "t1" }) });
+    await harness.emit("thread.deleted", { thread: harness.addThread({ id: "t1" }) });
     await Promise.resolve();
     const listed = await harness.callRpc<{ projectPrompts: { text: string }[] }>(
       "listPrompts",
@@ -306,7 +483,7 @@ describe("thread lifecycle", () => {
       projectId: "prj_1",
       autoSend: false,
     });
-    harness.emit("thread.deleted", { thread: harness.addThread({ id: "t1" }) });
+    await harness.emit("thread.deleted", { thread: harness.addThread({ id: "t1" }) });
     await Promise.resolve();
     const listed = await harness.callRpc<{
       threadPrompts: unknown[];
@@ -329,7 +506,7 @@ describe("thread lifecycle", () => {
       projectId: "prj_1",
       autoSend: true,
     });
-    harness.emit("thread.failed", {
+    await harness.emit("thread.failed", {
       thread: harness.addThread({ id: "t1" }),
       error: "provider died",
     });
@@ -564,7 +741,7 @@ describe("the agent's view", () => {
       .map((dir) => readFileSync(new URL(`./skills/${dir}/SKILL.md`, import.meta.url), "utf8").match(/^name:\s*(.+)$/m)?.[1].trim())
       .filter((name): name is string => Boolean(name))
       .sort();
-    expect(harness.agentSelection()).toEqual({ tools: [], skills: manifestSkills });
+    expect(await harness.agentSelection()).toEqual({ tools: [], skills: manifestSkills });
     expect([...AGENT_SKILLS].sort()).toEqual(manifestSkills);
   });
 
@@ -588,7 +765,7 @@ describe("the agent's view", () => {
 
   it("refuses a thread-scoped tool call with no thread", async () => {
     const harness = await setup();
-    const result = (await harness.callTool("prompts_queue", {
+    const result = (await harness.callToolWithoutThread("prompts_queue", {
       text: "nowhere to put this",
     })) as { isError?: boolean };
     expect(result.isError).toBe(true);
@@ -615,7 +792,7 @@ describe("the agent's view", () => {
     const harness = await setup();
     await harness.callRpc("addSnippet", { title: "Review", body: "Review the diff" });
     const provider = harness.mention("snippet");
-    const found = provider.search({ query: "rev", projectId: "prj_1" }) as {
+    const found = (await provider.search({ query: "rev", projectId: "prj_1", threadId: "t1", trigger: "@" })) as {
       id: string;
       title: string;
     }[];
@@ -790,5 +967,250 @@ describe("the manager overview", () => {
     });
     expect(overview.hiddenThreads).toBe(0);
     expect(overview.hiddenProjects).toBe(0);
+  });
+});
+
+describe("the cli, declared", () => {
+  const every = [
+    "list", "add", "send", "push", "stash", "arm", "disarm", "run", "pause", "resume",
+    "promote", "rm", "snips", "snip-add", "snip-show", "snip-rm", "group", "suggest",
+  ];
+
+  it("declares every command, each with its own --help", async () => {
+    const harness = await setup();
+    const cli = harness.host.inspection.registrations.cli!;
+    expect(cli.commands.map((command) => command.name).sort()).toEqual([...every].sort());
+    for (const command of every) {
+      const help = await harness.runCli([command, "--help"], { threadId: "t1" });
+      expect(help.exitCode, command).toBe(0);
+      expect(help.stdout, command).toContain(`bb prompts ${command}`);
+    }
+    const add = await harness.runCli(["add", "--help"]);
+    for (const flag of ["--project", "-p", "--global", "-g", "--arm", "--at", "--json"])
+      expect(add.stdout).toContain(flag);
+    // Help never runs the command.
+    expect(harness.sends).toHaveLength(0);
+  });
+
+  it("lists the queues with no command at all", async () => {
+    const harness = await setup();
+    await harness.runCli(["add", "-g", "everywhere"], { threadId: "t1" });
+    const bare = await harness.runCli([], { threadId: "t1" });
+    expect(bare.exitCode).toBe(0);
+    expect(bare.stdout).toContain("Global queue (1):");
+    expect(JSON.parse((await harness.runCli(["--json"], {})).stdout).global).toHaveLength(1);
+  });
+
+  it("refuses an unknown option with the nearest spelling", async () => {
+    const harness = await setup();
+    const result = await harness.runCli(["add", "--glob", "text"], { threadId: "t1" });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("unknown option '--glob'");
+    expect(result.stderr).toContain("Did you mean --global?");
+    const listed = JSON.parse((await harness.runCli(["list", "--json"], { threadId: "t1" })).stdout);
+    expect(listed.thread).toHaveLength(0);
+  });
+
+  it("reports failures as a JSON envelope under --json", async () => {
+    const harness = await setup();
+    const unknown = await harness.runCli(["rm", "pq_missing", "--json"], {});
+    expect(unknown.exitCode).toBe(1);
+    expect(JSON.parse(unknown.stdout)).toEqual({
+      ok: false,
+      error: {
+        code: "not_found",
+        message: "No prompt with id pq_missing.",
+        hint: "Run `bb prompts list` for the queued ids.",
+      },
+    });
+    const outside = JSON.parse((await harness.runCli(["add", "text", "--json"], {})).stdout);
+    expect(outside.error.code).toBe("not_in_thread");
+    expect(outside.error.hint).toContain("-p");
+    const both = JSON.parse((await harness.runCli(["add", "-p", "-g", "x", "--json"], { threadId: "t1" })).stdout);
+    expect(both.error.code).toBe("unexpected_argument");
+    const missing = JSON.parse((await harness.runCli(["snip-add", "body", "--json"], {})).stdout);
+    expect(missing.error.code).toBe("missing_required");
+    expect(missing.error.message).toContain("--title");
+  });
+
+  it("keeps the long and short scope spellings", async () => {
+    const harness = await setup();
+    const ctx = { threadId: "t1", projectId: "prj_1" };
+    await harness.runCli(["add", "--project", "long project"], ctx);
+    await harness.runCli(["add", "--global", "long global"], ctx);
+    await harness.runCli(["add", "-p", "short project"], ctx);
+    await harness.runCli(["add", "-g", "short global"], ctx);
+    const listed = JSON.parse((await harness.runCli(["list", "--json"], ctx)).stdout);
+    expect(listed.project.map((prompt: { text: string }) => prompt.text)).toEqual(["long project", "short project"]);
+    expect(listed.global.map((prompt: { text: string }) => prompt.text)).toEqual(["long global", "short global"]);
+  });
+
+  it("arms, schedules, pauses and resumes from the command line", async () => {
+    const harness = await setup();
+    const ctx = { threadId: "t1", projectId: "prj_1" };
+    const added = JSON.parse((await harness.runCli(["add", "--arm", "--at", "+5m", "--json", "later"], ctx)).stdout);
+    expect(added.prompt).toMatchObject({ autoSend: true, text: "later" });
+    expect(added.prompt.sendAt).toBeGreaterThan(Date.now());
+    const id = added.prompt.id as string;
+    expect((await harness.runCli(["disarm", id], ctx)).stdout).toBe(`Disarmed ${id}.`);
+    expect((await harness.runCli(["arm", id], ctx)).stdout).toBe(`Armed ${id}.`);
+    expect((await harness.runCli(["pause"], ctx)).stdout).toBe("Auto-send paused.");
+    expect(JSON.parse((await harness.runCli(["list", "--json"], ctx)).stdout).paused).toBe(true);
+    expect((await harness.runCli(["resume"], ctx)).stdout).toBe("Auto-send resumed.");
+    const bad = await harness.runCli(["add", "--at", "someday", "x"], ctx);
+    expect(bad.stderr).toContain('Can\'t parse --at "someday"');
+  });
+
+  it("saves, finds, queues and deletes snippets", async () => {
+    const harness = await setup();
+    const ctx = { threadId: "t1", projectId: "prj_1" };
+    await harness.runCli(["snip-add", "--title", "Lint", "--group", "ship", "run", "the", "linter"], ctx);
+    const saved = JSON.parse(
+      (await harness.runCli(["snip-add", "--title", "Push", "--group", "ship", "-p", "--json", "commit and push"], ctx)).stdout,
+    );
+    expect(saved.snippet).toMatchObject({ title: "Push", groupName: "ship", projectId: "prj_1" });
+    expect((await harness.runCli(["snips", "linter"], ctx)).stdout).toContain("Lint");
+    expect((await harness.runCli(["group", "ship"], ctx)).stdout).toBe('Queued 2 prompt(s) from "ship".');
+    const listed = JSON.parse((await harness.runCli(["list", "--json"], ctx)).stdout);
+    expect(listed.thread.map((prompt: { text: string }) => prompt.text)).toEqual(["run the linter", "commit and push"]);
+    expect((await harness.runCli(["snip-rm", saved.snippet.id], ctx)).exitCode).toBe(0);
+    expect((await harness.runCli(["snip-show", saved.snippet.id], ctx)).exitCode).toBe(1);
+    const badSet = await harness.runCli(["snip-show", "snip_x", "--set", "novalue"], ctx);
+    expect(badSet.stderr).toContain("is not key=value");
+  });
+
+  it("answers suggest even with mining off", async () => {
+    const harness = await setup({ settings: { mineHistory: "off" } });
+    const result = await harness.runCli(["suggest", "--refresh"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("History mining is off");
+  });
+});
+
+describe("settings validation", () => {
+  it("holds the idle delay to 0-3600 seconds", async () => {
+    const harness = await setup();
+    for (const bad of ["abc", "-1", "3601", "5 minutes", "1e3"])
+      await expect(harness.setSettings({ autoSendDelaySeconds: bad }), bad).rejects.toThrow(/0 to 3600/);
+    for (const good of ["0", "3600", " 20 ", "2.5", ""])
+      await expect(harness.setSettings({ autoSendDelaySeconds: good }), good).resolves.toBeUndefined();
+    // A long run of spaces is refused at once, not after seconds of backtracking.
+    const started = performance.now();
+    await expect(harness.setSettings({ autoSendDelaySeconds: `${" ".repeat(50_000)}x` })).rejects.toThrow(/0 to 3600/);
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+
+  it("still loads an idle delay stored before validation existed", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = await setup({ settings: { autoSendDelaySeconds: "soon" } });
+      await harness.callRpc("addPrompt", {
+        text: "legacy",
+        scope: "thread",
+        threadId: "t1",
+        projectId: "prj_1",
+        autoSend: true,
+      });
+      await harness.emit("thread.idle", idleEvent(harness, "t1"));
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(harness.sends).toHaveLength(0);
+      // Unparseable, so the 20 second default applies.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(harness.sends).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("checks model overrides line by line", async () => {
+    const harness = await setup();
+    await expect(
+      harness.setSettings({ quickRepliesModels: "claude-code = claude-haiku-5-5\n# a comment\n\ncodex = gpt-6-luna" }),
+    ).resolves.toBeUndefined();
+    await expect(harness.setSettings({ quickRepliesModels: "claude-code = claude-haiku-5-5\nhaiku please" })).rejects.toThrow(
+      /Line 2: write provider = model/,
+    );
+    await expect(harness.setSettings({ quickRepliesModels: "claude code = haiku" })).rejects.toThrow(/Line 1/);
+  });
+
+  it("checks quick reply lists line by line", async () => {
+    const harness = await setup();
+    await expect(harness.setSettings({ quickRepliesAnyTime: "Status | status\njust the text" })).resolves.toBeUndefined();
+    await expect(harness.setSettings({ quickRepliesAfterStop: "Retry |" })).rejects.toThrow(/Line 1: add the text/);
+    await expect(harness.setSettings({ quickRepliesAfterDone: `${"x".repeat(81)} | go` })).rejects.toThrow(/80 characters/);
+    const many = Array.from({ length: 21 }, (_, index) => `reply ${index}`).join("\n");
+    await expect(harness.setSettings({ quickRepliesAnyTime: many })).rejects.toThrow(/20 lines/);
+  });
+});
+
+describe("atomic and concurrent work", () => {
+  it("queues a snippet group whole or not at all", async () => {
+    const harness = await setup();
+    await harness.callRpc("addSnippet", { title: "One", body: "first step", groupName: "ship" });
+    await harness.callRpc("addSnippet", { title: "Two", body: "second step", groupName: "ship" });
+    harness.db().exec(`CREATE TRIGGER refuse_second BEFORE INSERT ON prompts WHEN NEW.text = 'second step'
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    const result = await harness.callRpc<{ queued: number; error: string | null }>("queueSnippetGroup", {
+      groupName: "ship",
+      scope: "thread",
+      threadId: "t1",
+      projectId: "prj_1",
+    });
+    expect(result).toEqual({ queued: 0, error: "disk full" });
+    const listed = await harness.callRpc<{ threadPrompts: unknown[] }>("listPrompts", { threadId: "t1", projectId: "prj_1" });
+    expect(listed.threadPrompts).toHaveLength(0);
+    const { snippets } = await harness.callRpc<{ snippets: { useCount: number }[] }>("listSnippets", { query: "", projectId: null });
+    expect(snippets.every((snippet) => snippet.useCount === 0)).toBe(true);
+  });
+
+  it("sends scheduled prompts for other threads while one thread is slow", async () => {
+    const harness = await setup();
+    const due = Date.now() - 1_000;
+    for (const [threadId, text] of [["t1", "slow one"], ["t1", "slow two"], ["t2", "quick"]] as const)
+      await harness.callRpc("addPrompt", { text, scope: "thread", threadId, projectId: "prj_1", autoSend: false, sendAt: due });
+    const release = harness.holdSends("t1");
+    const sweep = harness.runSchedule("scheduled-send");
+    await vi.waitFor(() => expect(harness.sends.map((send) => send.text)).toEqual(["quick"]));
+    release();
+    await sweep;
+    // One thread's prompts still go out in their own order.
+    expect(harness.sends.map((send) => send.text)).toEqual(["quick", "slow one", "slow two"]);
+  });
+});
+
+describe("archived thread history", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("reads an archived thread once and a live one every scan, until a refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-01T00:00:00Z"));
+    const harness = await setup();
+    harness.addThread({ id: "t3", archivedAt: Date.now() - 60_000 });
+    for (const key of ["thread:t1", "thread:t3"])
+      harness.setPromptHistory(key, [
+        { createdAt: 1, input: [{ type: "text", text: "audit the plugin and polish it up" }] },
+      ]);
+    const reads = (threadId: string) =>
+      harness.host.inspection.sdk
+        .callsTo("threads.promptHistory")
+        .filter(([args]) => (args as { threadId: string }).threadId === threadId).length;
+    const mine = async (refresh: boolean) => {
+      await harness.callRpc("suggestSnippets", { refresh });
+      await vi.waitFor(async () => {
+        const read = await harness.callRpc<{ computing: boolean }>("suggestSnippets", { refresh: false });
+        expect(read.computing).toBe(false);
+      });
+    };
+
+    await mine(false);
+    expect([reads("t1"), reads("t3")]).toEqual([1, 1]);
+    // Past the six-hour freshness window, a read starts a new scan.
+    vi.setSystemTime(Date.now() + 7 * 3_600_000);
+    await mine(false);
+    expect([reads("t1"), reads("t3")]).toEqual([2, 1]);
+    // An explicit refresh reads everything again.
+    await mine(true);
+    expect([reads("t1"), reads("t3")]).toEqual([3, 2]);
+    expect(harness.host.inspection.logEntries.some((entry) => entry.message.includes("1 archived from cache"))).toBe(true);
   });
 });
