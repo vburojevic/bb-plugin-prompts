@@ -16,8 +16,10 @@
 // A thread ending is not the end of its prompts: they move to the project's
 // queue, so the next session in that project still has the user's writing.
 import { execFile } from "node:child_process";
-import { readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { constants as fsConstants } from "node:fs";
+import { access, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   parseModelOverrides,
@@ -27,7 +29,16 @@ import {
 } from "./lib/ai-replies";
 import { createAiReplies, type ModelRequest, type ThreadMeta } from "./lib/ai-service";
 import { rpcContract } from "./lib/contract";
-import { createModelRunner } from "./lib/model-runner";
+import {
+  createCliLocator,
+  createHiddenRunner,
+  createModelRunner,
+  HELPER_TITLE,
+  orphanHelpers,
+  parseLoginPath,
+  PATH_MARKER,
+  type HelperRow,
+} from "./lib/model-runner";
 import { registerAgentTools } from "./lib/agent-tools";
 import { CLI_COMMANDS, createCliRunner } from "./lib/cli";
 import { toHistoryPrompt, type HistoryEntryLike } from "./lib/history";
@@ -362,10 +373,8 @@ export default function plugin(bb: BbPluginApi) {
 
   // ---- AI quick replies ----
   //
-  // Hidden child threads answer when they go idle (or fail); the runner waits
-  // on these. Polling backs the events up, since a child can finish before
-  // its waiter is registered.
-  const childWaiters = new Map<string, { done(error: Error | null): void }>();
+  // The fast path runs the provider's CLI directly (lib/model-runner.ts); a
+  // hidden bb thread answers when the CLI cannot.
 
   async function lastAgentText(threadId: string): Promise<string> {
     const rows = await bb.sdk.threads.events.list({
@@ -395,84 +404,104 @@ export default function plugin(bb: BbPluginApi) {
     return personal.id;
   }
 
-  async function runHidden(request: ModelRequest, signal: AbortSignal): Promise<string> {
-    const { thread } = request;
-    // On the thread's own machine, where its provider is installed and signed
-    // in, in a fresh projectless workspace bb owns: never the user's checkout.
-    // The helper only reads its prompt; a small model that reaches for a tool
-    // anyway finds nothing of the user's to change.
-    const hostId =
-      thread.environmentId === null
-        ? undefined
-        : await bb.sdk.environments
-            .get({ environmentId: thread.environmentId })
-            .then((environment) => (environment as { hostId?: string }).hostId)
-            .catch(() => undefined);
-    const child = await bb.sdk.threads.spawn({
-      projectId: await personalProjectId(),
-      environment: { type: "host", ...(hostId ? { hostId } : {}), workspace: { type: "personal" } },
-      providerId: request.providerId,
-      ...(request.model ? { model: request.model } : {}),
-      ...(request.reasoningLevel ? { reasoningLevel: request.reasoningLevel } : {}),
-      // Not parented: a child reports to its parent, which would put the
-      // suggestions into the conversation they are about.
-      visibility: "hidden",
-      title: "Quick replies",
-      prompt: request.prompt,
-    });
-    const childId = child.id;
-    try {
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const finish = (error: Error | null) => {
-          if (settled) return;
-          settled = true;
-          clearInterval(poll);
-          childWaiters.delete(childId);
-          signal.removeEventListener("abort", onAbort);
-          if (error) reject(error);
-          else resolve();
-        };
-        const onAbort = () => finish(new Error("aborted"));
-        signal.addEventListener("abort", onAbort);
-        childWaiters.set(childId, { done: finish });
-        const poll = setInterval(() => {
-          void bb.sdk.threads
-            .get({ threadId: childId })
-            .then((row) => {
-              const status = (row as { status?: string }).status;
-              if (status === "idle") finish(null);
-              else if (status === "error") finish(new Error("The helper thread failed"));
-            })
-            .catch(() => {});
-        }, 1_500);
+  /** The helper, and the personal workspace bb made for it, go away at once. */
+  async function removeHelper(childId: string): Promise<void> {
+    const childEnvironment = await bb.sdk.threads
+      .get({ threadId: childId })
+      .then((row) => (row as { environmentId?: string | null }).environmentId ?? null)
+      .catch(() => null);
+    await bb.sdk.threads.stop({ threadId: childId }).catch(() => {});
+    await bb.sdk.threads.delete({ threadId: childId, childThreadsConfirmed: true }).catch(() => {});
+    if (childEnvironment !== null)
+      await bb.sdk.environments.delete({ environmentId: childEnvironment }).catch((error) => {
+        if (!disposed) bb.log.warn(`quick replies: helper workspace cleanup failed: ${errorText(error)}`);
       });
-      return await lastAgentText(childId);
-    } finally {
-      // The helper, and the personal workspace bb made for it, go away at
-      // once: nothing piles up in the thread list or on disk.
-      void (async () => {
-        const childEnvironment = await bb.sdk.threads
-          .get({ threadId: childId })
-          .then((row) => (row as { environmentId?: string | null }).environmentId ?? null)
-          .catch(() => null);
-        await bb.sdk.threads.stop({ threadId: childId }).catch(() => {});
-        await bb.sdk.threads.delete({ threadId: childId, childThreadsConfirmed: true }).catch(() => {});
-        if (childEnvironment !== null)
-          await bb.sdk.environments.delete({ environmentId: childEnvironment }).catch((error) => {
-            if (!disposed) bb.log.warn(`quick replies: helper workspace cleanup failed: ${errorText(error)}`);
-          });
-      })();
-    }
   }
 
-  const runModel = createModelRunner({
-    exec: (commandLine, options) =>
+  const helpers = createHiddenRunner({
+    async spawn(request) {
+      const { thread } = request;
+      // On the thread's own machine, where its provider is installed and
+      // signed in, in a fresh projectless workspace bb owns: never the user's
+      // checkout. The helper only reads its prompt; a small model that reaches
+      // for a tool anyway finds nothing of the user's to change.
+      const hostId =
+        thread.environmentId === null
+          ? undefined
+          : await bb.sdk.environments
+              .get({ environmentId: thread.environmentId })
+              .then((environment) => (environment as { hostId?: string }).hostId)
+              .catch(() => undefined);
+      const child = await bb.sdk.threads.spawn({
+        projectId: await personalProjectId(),
+        environment: { type: "host", ...(hostId ? { hostId } : {}), workspace: { type: "personal" } },
+        providerId: request.providerId,
+        ...(request.model ? { model: request.model } : {}),
+        ...(request.reasoningLevel ? { reasoningLevel: request.reasoningLevel } : {}),
+        // Not parented: a child reports to its parent, which would put the
+        // suggestions into the conversation they are about.
+        visibility: "hidden",
+        title: HELPER_TITLE,
+        prompt: request.prompt,
+      });
+      return child.id;
+    },
+    status: (childId) =>
+      bb.sdk.threads
+        .get({ threadId: childId })
+        .then((row) => (row as { status?: string }).status ?? null),
+    lastText: lastAgentText,
+    cleanup: removeHelper,
+  });
+
+  /** Helpers an earlier load left behind (a crash, a reload mid-turn). */
+  async function sweepHelpers(): Promise<void> {
+    const rows = await bb.sdk.threads.list({
+      projectId: await personalProjectId(),
+      includeHidden: true,
+      originPluginId: bb.pluginId,
+      limit: 200,
+    });
+    const orphans = orphanHelpers(rows as unknown as HelperRow[], Date.now(), helpers.isLive);
+    for (const childId of orphans) {
+      if (disposed) return;
+      await removeHelper(childId);
+    }
+    if (orphans.length > 0 && !disposed)
+      bb.log.info(`quick replies: removed ${orphans.length} leftover helper threads`);
+  }
+
+  // The user's login PATH, learned once, so no turn pays for a login shell.
+  const locator = createCliLocator({
+    loginPath: () =>
       new Promise((resolve) => {
         const shell = process.env.SHELL && /^\/[\w/]+$/.test(process.env.SHELL) ? process.env.SHELL : "/bin/sh";
-        const child = execFile(
+        execFile(
           shell,
-          ["-lc", commandLine],
+          ["-lc", `printf '%s%s%s' '${PATH_MARKER}' "$PATH" '${PATH_MARKER}'`],
+          { cwd: homedir(), env: process.env, timeout: 15_000, maxBuffer: 1024 * 1024 },
+          (error, stdout) => resolve(error ? null : parseLoginPath(String(stdout))),
+        );
+      }),
+    isExecutable: async (file) => {
+      await access(file, fsConstants.X_OK);
+      return (await stat(file)).isFile();
+    },
+    basePath: process.env.PATH,
+    extraDirs: [`${homedir()}/.local/bin`, "/opt/homebrew/bin", "/usr/local/bin"],
+  });
+  // Warm it just after load, so the first turn finds the CLIs ready.
+  const warmTimer = setTimeout(() => void locator.searchPath(), 3_000);
+  warmTimer.unref?.();
+
+  const cliWorkdir = join(tmpdir(), "bb-quick-replies");
+  const runModel = createModelRunner({
+    exec: async (file, args, options) => {
+      await mkdir(options.cwd, { recursive: true });
+      return new Promise((resolve) => {
+        const child = execFile(
+          file,
+          [...args],
           {
             cwd: options.cwd,
             env: options.env as NodeJS.ProcessEnv,
@@ -485,17 +514,26 @@ export default function plugin(bb: BbPluginApi) {
               error && typeof (error as { code?: unknown }).code === "number"
                 ? ((error as { code: number }).code)
                 : error
-                  ? 1
+                  ? null
                   : 0;
-            resolve({ stdout: String(stdout), stderr: String(stderr), code });
+            // A spawn failure (ENOENT, EACCES) prints nothing; say what it was.
+            const spawnError =
+              error && typeof (error as { code?: unknown }).code === "string"
+                ? `${(error as { code: string }).code}: ${error.message}`
+                : "";
+            resolve({ stdout: String(stdout), stderr: `${String(stderr)}${spawnError}`, code });
           },
         );
         child.stdin?.on("error", () => {});
         child.stdin?.end(options.input);
-      }),
-    hidden: runHidden,
+      });
+    },
+    locate: locator.locate,
+    hidden: helpers.run,
     readFile: (path) => readFile(path, "utf8"),
+    writeFile: (path, content) => writeFile(path, content, "utf8"),
     removeFile: (path) => rm(path, { force: true }),
+    workdir: cliWorkdir,
     tmpdir: tmpdir(),
     env: process.env,
     log: bb.log,
@@ -554,14 +592,39 @@ export default function plugin(bb: BbPluginApi) {
     avoid: (projectId) => store.dismissedReplies(projectId),
     catalog: catalogFor,
     overrides: () => modelOverrides,
-    run: runModel,
+    run: runModel.run,
     kvGet: (key) => bb.storage.kv.get(key),
     kvSet: (key, value) => bb.storage.kv.set(key, value as never),
+    kvDelete: (key) => bb.storage.kv.delete(key),
+    kvList: (prefix) => bb.storage.kv.list(prefix),
     publish: (threadId, projectId) =>
       notify({ topic: "quick-replies", kind: "changed", threadId, projectId }),
     log: bb.log,
     isDisposed: () => disposed,
   });
+
+  // Once per load, after startup settles: remove helpers and saved replies an
+  // earlier load left for threads that are gone.
+  async function sweepLeftovers(): Promise<void> {
+    await sweepHelpers().catch((error) => {
+      if (!disposed) bb.log.warn(`quick replies: helper sweep failed: ${errorText(error)}`);
+    });
+    await runModel.sweepAgy().catch(() => 0);
+    const dropped = await ai
+      .sweep(async (threadIds) => {
+        const rows = (await bb.sdk.threads.list({
+          threadIds,
+          includeHidden: true,
+          limit: threadIds.length,
+        })) as unknown as { id: string; archivedAt?: number | null; deletedAt?: number | null }[];
+        return new Set(rows.filter((row) => !row.archivedAt && !row.deletedAt).map((row) => row.id));
+      })
+      .catch(() => 0);
+    if (dropped > 0 && !disposed)
+      bb.log.info(`quick replies: dropped saved replies for ${dropped} ended threads`);
+  }
+  const sweepTimer = setTimeout(() => void sweepLeftovers(), 30_000);
+  sweepTimer.unref?.();
 
   const refOf = (input: {
     scope: "thread" | "project" | "global";
@@ -903,7 +966,7 @@ export default function plugin(bb: BbPluginApi) {
   }
 
   bb.events.on("thread.idle", ({ thread }) => {
-    childWaiters.get(thread.id)?.done(null);
+    helpers.settle(thread.id, null);
     if (store.countQueued(thread.id) === 0) return;
     notify({
       topic: "queue",
@@ -943,7 +1006,7 @@ export default function plugin(bb: BbPluginApi) {
   // behind a banner promising it will send "when the agent finishes". Hold it
   // explicitly instead: pausing is visible, reversible, and says what happened.
   bb.events.on("thread.failed", ({ thread, error }) => {
-    childWaiters.get(thread.id)?.done(new Error(error ? `The helper thread failed: ${error}` : "The helper thread failed"));
+    helpers.settle(thread.id, new Error(error ? `The helper thread failed: ${error}` : "The helper thread failed"));
     cancelIdleTimer(thread.id);
     bumpEpoch(thread.id);
     if (!store.nextArmed(thread.id)) return;
@@ -965,6 +1028,7 @@ export default function plugin(bb: BbPluginApi) {
   function endThread(thread: { id: string; projectId?: string; title?: string | null; titleFallback?: string | null }): void {
     cancelIdleTimer(thread.id);
     bumpEpoch(thread.id);
+    void ai.forget(thread.id).catch(() => {});
     void operations
       .endThread(thread.id, {
         projectId: thread.projectId ?? null,
@@ -980,8 +1044,11 @@ export default function plugin(bb: BbPluginApi) {
     // A mine in flight outlives this context by seconds; the flag stops it
     // from logging or publishing through an API that is already gone.
     disposed = true;
+    clearTimeout(sweepTimer);
+    clearTimeout(warmTimer);
+    runModel.dispose();
     ai.dispose();
-    for (const waiter of childWaiters.values()) waiter.done(new Error("aborted"));
+    helpers.dispose();
     for (const timer of idleTimers.values()) clearTimeout(timer);
     idleTimers.clear();
     threadEpoch.clear();
