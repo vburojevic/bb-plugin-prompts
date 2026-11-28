@@ -10,7 +10,13 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { hasTokens } from "../lib/template";
-import { createPromptActions, createReorder } from "./actions";
+import {
+  createPromptActions,
+  createReorder,
+  deleteSnippetWithUndo,
+  failureMessage,
+  run,
+} from "./actions";
 import {
   FillInDialog,
   PromptEditor,
@@ -71,6 +77,7 @@ export function QueueView({
   fixedHeight = false,
   onOpenManager = null,
   surface = "all",
+  active = true,
 }: {
   threadId: string | null;
   projectId: string | null;
@@ -87,12 +94,20 @@ export function QueueView({
   fixedHeight?: boolean;
   /** Renders an expand button that jumps to the full manager screen. */
   onOpenManager?: (() => void) | null;
+  /**
+   * False while the view is mounted but not on screen (a side-panel tab bb
+   * keeps alive): reads pause, and catch up when it shows again.
+   */
+  active?: boolean;
 }) {
-  const { data, state, refresh, rpc } = useQueue({ threadId, projectId });
+  const { data, state, refresh, rpc } = useQueue({ threadId, projectId }, active);
   const [tab, setTab] = useState<Tab>(
     surface === "snippets" ? "snippets" : threadId !== null ? "thread" : projectId !== null ? "project" : "global",
   );
   const [search, setSearch] = useState("");
+  // The prompt filter is local and stays instant; the snippet search is a
+  // server read, so it waits for a pause in typing.
+  const snippetQuery = useDebouncedValue(search, 180);
   const [draft, setDraft] = useState("");
   const [armDraft, setArmDraft] = useState(false);
   const [editing, setEditing] = useState<PromptDto | null>(null);
@@ -135,9 +150,10 @@ export function QueueView({
     total: snippetTotal,
     state: snippetState,
     refresh: refreshSnippets,
-  } = useSnippets(rpc, search, projectId, snippetsActive);
+  } = useSnippets(rpc, snippetQuery, projectId, snippetsActive && active);
 
   const refreshNative = useCallback(() => {
+    if (!active) return;
     if (threadId === null) {
       setNativeItems([]);
       return;
@@ -146,7 +162,7 @@ export function QueueView({
       .call("listNativeQueue", { threadId })
       .then((result) => setNativeItems(result.items))
       .catch(() => setNativeItems([]));
-  }, [rpc, threadId]);
+  }, [rpc, threadId, active]);
 
   useEffect(() => {
     if (activeTab === "thread") refreshNative();
@@ -154,7 +170,7 @@ export function QueueView({
   usePromptSignal(["native"], { threadId, projectId }, refreshNative);
   // Writes this plugin did not make (the composer queueing a message, an edit
   // in bb's queue card, a delivery) arrive as bb's own queue change events.
-  useNativeQueueChanges(threadId, refreshNative, activeTab === "thread");
+  useNativeQueueChanges(threadId, refreshNative, activeTab === "thread" && active);
 
   const filter = useCallback(
     (prompts: PromptDto[]) => {
@@ -218,40 +234,55 @@ export function QueueView({
     return onInsertText === null ? false : onInsertText(text);
   }
 
+  /**
+   * Ask for a template's fill-ins first, when it has any. `confirmLabel` names
+   * what the dialog's button then does: insert, queue or push.
+   */
   function withFillIns(
     text: string,
     title: string,
+    confirmLabel: string,
     deliver: (filled: string) => void,
   ): void {
     if (hasTokens(text)) {
-      setFillIn({ text, title, complete: deliver });
+      setFillIn({ text, title, confirmLabel, complete: deliver });
       return;
     }
     deliver(text);
   }
 
+  /** Count a snippet use. Bookkeeping only: a failure is not worth a toast. */
+  function countSnippetUse(snippet: SnippetDto): void {
+    void rpc.call("useSnippet", { id: snippet.id }).catch(() => {});
+  }
+
   function injectPrompt(prompt: PromptDto): void {
-    withFillIns(prompt.text, previewText(prompt.text).slice(0, 40), (text) => {
+    withFillIns(prompt.text, previewText(prompt.text).slice(0, 40), "Insert", (text) => {
       if (!deliverText(text)) return;
-      void rpc
-        .call("consumePrompt", { id: prompt.id, via: "inject" })
-        .then(() => {
-          refresh();
-          toast.success("Prompt added to the composer", {
-            action: {
-              label: "Keep queued",
-              onClick: () =>
-                void rpc.call("restorePrompt", { id: prompt.id }).then(refresh),
-            },
-          });
+      void run(
+        () => rpc.call("consumePrompt", { id: prompt.id, via: "inject" }),
+        "Inserted, but the prompt is still queued",
+      ).then((result) => {
+        refresh();
+        if (result === undefined) return;
+        toast.success("Prompt added to the composer", {
+          action: {
+            label: "Keep queued",
+            onClick: () =>
+              void run(
+                () => rpc.call("restorePrompt", { id: prompt.id }),
+                "Could not keep the prompt queued",
+              ).then(refresh),
+          },
         });
+      });
     });
   }
 
   function insertSnippet(snippet: SnippetDto): void {
-    withFillIns(snippet.body, snippet.title, (filled) => {
+    withFillIns(snippet.body, snippet.title, "Insert", (filled) => {
       if (!deliverText(filled)) return;
-      void rpc.call("useSnippet", { id: snippet.id });
+      countSnippetUse(snippet);
       toast.success(`“${snippet.title}” inserted`);
     });
   }
@@ -262,7 +293,7 @@ export function QueueView({
     target: QueueTarget,
     sendAt: number | null = null,
   ): void {
-    withFillIns(snippet.body, snippet.title, (filled) => {
+    withFillIns(snippet.body, snippet.title, "Queue", (filled) => {
       void rpc
         .call("addPrompt", {
           text: filled,
@@ -275,7 +306,7 @@ export function QueueView({
             toast.error(error ?? "Failed to queue the snippet");
             return;
           }
-          void rpc.call("useSnippet", { id: snippet.id });
+          countSnippetUse(snippet);
           refresh();
           toast.success(
             sendAt !== null && canSchedule(target)
@@ -283,7 +314,9 @@ export function QueueView({
               : `“${snippet.title}” queued for ${target.phrase}`,
           );
         })
-        .catch(() => toast.error("Failed to queue the snippet"));
+        .catch((error: unknown) =>
+          toast.error(failureMessage(error, "Failed to queue the snippet")),
+        );
     });
   }
 
@@ -302,16 +335,22 @@ export function QueueView({
     const text = draft.trim();
     if (!text) return;
     const sendAt = writeScope === "thread" ? draftSendAt : null;
-    const { prompt, error } = await rpc.call("addPrompt", {
-      text,
-      scope: writeScope,
-      threadId: writeScope === "thread" ? threadId : null,
-      projectId: writeScope === "project" ? projectId : null,
-      autoSend: armDraft && writeScope === "thread",
-      sendAt,
-    });
-    if (!prompt) {
-      toast.error(error ?? "Could not queue that prompt");
+    const result = await run(
+      () =>
+        rpc.call("addPrompt", {
+          text,
+          scope: writeScope,
+          threadId: writeScope === "thread" ? threadId : null,
+          projectId: writeScope === "project" ? projectId : null,
+          autoSend: armDraft && writeScope === "thread",
+          sendAt,
+        }),
+      "Could not queue that prompt",
+    );
+    // A failed call keeps the draft, so nothing typed is lost.
+    if (result === undefined) return;
+    if (!result.prompt) {
+      toast.error(result.error ?? "Could not queue that prompt");
       return;
     }
     setDraft("");
@@ -400,32 +439,32 @@ export function QueueView({
 
   function pushToNative(prompt: PromptDto): void {
     if (threadId === null) return;
-    withFillIns(prompt.text, previewText(prompt.text).slice(0, 40), (text) => {
-      const send = () =>
-        rpc.call("pushToNativeQueue", { id: prompt.id, threadId }).then(
-          ({ pushed, error }) => {
-            refresh();
-            refreshNative();
-            if (pushed)
-              toast.success("Moved to bb's queue — sends with the next turn");
-            else toast.error(error ?? "Push failed");
-          },
-        );
-      // Fill-ins resolved? Persist the filled text before pushing so the native
-      // queue receives the final prompt, not the template.
-      if (text !== prompt.text)
-        void rpc.call("updatePrompt", { id: prompt.id, text }).then(send);
-      else void send();
+    withFillIns(prompt.text, previewText(prompt.text).slice(0, 40), "Push", (text) => {
+      void run(async () => {
+        // Fill-ins resolved? Persist the filled text before pushing so the
+        // native queue receives the final prompt, not the template.
+        if (text !== prompt.text)
+          await rpc.call("updatePrompt", { id: prompt.id, text });
+        return rpc.call("pushToNativeQueue", { id: prompt.id, threadId });
+      }, "Push failed").then((result) => {
+        refresh();
+        refreshNative();
+        if (result === undefined) return;
+        if (result.pushed)
+          toast.success("Moved to bb's queue — sends with the next turn");
+        else toast.error(result.error ?? "Push failed");
+      });
     });
   }
 
   function stashAll(): void {
     if (threadId === null) return;
-    void rpc
-      .call("stashAllNative", { threadId })
-      .then(({ stashed, skipped, error }) => {
+    void run(() => rpc.call("stashAllNative", { threadId }), "Stash failed").then(
+      (result) => {
         refresh();
         refreshNative();
+        if (result === undefined) return;
+        const { stashed, skipped, error } = result;
         if (error) {
           toast.error(error);
           return;
@@ -435,38 +474,48 @@ export function QueueView({
             `Stashed ${stashed} message${stashed === 1 ? "" : "s"} — nothing sends until you say so`,
           );
         if (skipped > 0) toast(`${skipped} non-text message(s) left in place`);
-      });
+      },
+    );
   }
 
   function stashNative(item: NativeQueueItem): void {
     if (threadId === null) return;
-    void rpc
-      .call("stashNativeMessage", { threadId, queuedMessageId: item.id })
-      .then(({ prompt, error }) => {
-        refresh();
-        refreshNative();
-        if (prompt) toast.success("Stashed — it won't send until you say so");
-        else toast.error(error ?? "Stash failed");
-      });
+    void run(
+      () => rpc.call("stashNativeMessage", { threadId, queuedMessageId: item.id }),
+      "Stash failed",
+    ).then((result) => {
+      refresh();
+      refreshNative();
+      if (result === undefined) return;
+      if (result.prompt) toast.success("Stashed — it won't send until you say so");
+      else toast.error(result.error ?? "Stash failed");
+    });
   }
 
   function sendNative(item: NativeQueueItem): void {
     if (threadId === null) return;
-    void rpc
-      .call("sendNativeNow", { threadId, queuedMessageId: item.id })
-      .then(({ sent, error }) => {
-        refreshNative();
-        if (sent) toast.success("Sent");
-        else toast.error(error ?? "Send failed");
-      });
+    void run(
+      () => rpc.call("sendNativeNow", { threadId, queuedMessageId: item.id }),
+      "Send failed",
+    ).then((result) => {
+      refreshNative();
+      if (result === undefined) return;
+      if (result.sent) toast.success("Sent");
+      else toast.error(result.error ?? "Send failed");
+    });
   }
 
   // ---- queue-level controls ----
 
   async function runQueue(): Promise<void> {
     if (threadId === null) return;
-    const { armed } = await rpc.call("armAll", { threadId });
+    const result = await run(
+      () => rpc.call("armAll", { threadId }),
+      "Could not run the queue",
+    );
     refresh();
+    if (result === undefined) return;
+    const { armed } = result;
     toast.success(
       armed > 0
         ? `Armed ${armed} prompt${armed === 1 ? "" : "s"} — the queue drains as the agent idles`
@@ -514,27 +563,8 @@ export function QueueView({
                     groupName: entry.groupName ?? "",
                     projectId: entry.projectId,
                   }),
-                onDelete: (entry) => {
-                  void rpc.call("deleteSnippet", { id: entry.id }).then(() => {
-                    refreshSnippets();
-                    toast("Snippet deleted", {
-                      action: {
-                        label: "Undo",
-                        onClick: () =>
-                          void rpc
-                            .call("addSnippet", {
-                              title: entry.title,
-                              body: entry.body,
-                              description: entry.description,
-                              keywords: entry.keywords,
-                              groupName: entry.groupName,
-                              projectId: entry.projectId,
-                            })
-                            .then(refreshSnippets),
-                      },
-                    });
-                  });
-                },
+                onDelete: (entry) =>
+                  void deleteSnippetWithUndo(rpc, entry, refreshSnippets),
               }}
             />
           ))}
@@ -683,6 +713,7 @@ export function QueueView({
             value={search}
             onChange={(event) => setSearch(event.target.value)}
             placeholder={snippetsActive ? "Search snippets…" : "Filter prompts…"}
+            aria-label={snippetsActive ? "Search snippets" : "Filter prompts"}
             className="h-7 text-sm"
           />
           {activeTab === "thread" && hasThreadTab ? (
@@ -706,9 +737,12 @@ export function QueueView({
                     variant="outline"
                     className="h-7 shrink-0 px-2 text-xs"
                     onClick={() =>
-                      void rpc
-                        .call("setPaused", { threadId, paused: !data.paused })
-                        .then(refresh)
+                      void run(
+                        () => rpc.call("setPaused", { threadId, paused: !data.paused }),
+                        data.paused
+                          ? "Could not resume auto-send"
+                          : "Could not pause auto-send",
+                      ).then(refresh)
                     }
                     aria-label={data.paused ? "Resume auto-send" : "Pause auto-send"}
                   >
@@ -724,7 +758,10 @@ export function QueueView({
                     variant="ghost"
                     className="h-7 shrink-0 px-2 text-xs"
                     onClick={() =>
-                      void rpc.call("disarmThread", { threadId }).then(refresh)
+                      void run(
+                        () => rpc.call("disarmThread", { threadId }),
+                        "Could not disarm auto-send",
+                      ).then(refresh)
                     }
                   >
                     Disarm all
@@ -825,6 +862,7 @@ export function QueueView({
               }
             }}
             placeholder="Write a prompt for later…"
+            aria-label="Write a prompt for later"
             className="min-h-16 resize-none text-sm"
             onFocus={(event) => {
               // Mobile fallback: vaul repositions the drawer for the keyboard,
@@ -1002,4 +1040,15 @@ function ListError({
       </Button>
     </div>
   );
+}
+
+/** `value`, once it has held still for `delayMs`. */
+function useDebouncedValue<T>(value: T, delayMs: number): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    if (Object.is(value, settled)) return;
+    const timer = setTimeout(() => setSettled(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, settled, delayMs]);
+  return settled;
 }

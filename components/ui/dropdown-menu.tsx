@@ -594,12 +594,69 @@ const DropdownMenuGroup = React.forwardRef<
 DropdownMenuGroup.displayName = "DropdownMenuGroup";
 
 // ---------------------------------------------------------------------------
-// Sub-menu components (desktop-only, no callers on mobile)
+// Sub-menu components
+//
+// Desktop: Radix's own fly-out sub menu. Compact viewports: the root menu is a
+// drawer with no Radix Root behind it, and Radix's Sub throws without one, so
+// the sub menu becomes an inline section that the trigger expands in place.
+// `open` / `onOpenChange` work the same on both, which is how callers load a
+// sub menu's items when it opens (hover, keyboard or tap alike).
 // ---------------------------------------------------------------------------
 
 const DropdownMenuPortal = DropdownMenuPrimitive.Portal;
 
-const DropdownMenuSub = DropdownMenuPrimitive.Sub;
+interface CompactSubContextValue {
+  open: boolean;
+  setOpen: (open: boolean) => void;
+  contentId: string;
+}
+
+const CompactSubContext = React.createContext<CompactSubContextValue | null>(
+  null,
+);
+
+function DropdownMenuSub({
+  children,
+  open: controlledOpen,
+  defaultOpen,
+  onOpenChange,
+}: React.ComponentProps<typeof DropdownMenuPrimitive.Sub>) {
+  const { isCompactViewport } = useResponsiveMenu();
+  const [uncontrolledOpen, setUncontrolledOpen] = React.useState(
+    defaultOpen ?? false,
+  );
+  const contentId = React.useId();
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = React.useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) setUncontrolledOpen(next);
+      onOpenChange?.(next);
+    },
+    [controlledOpen, onOpenChange],
+  );
+  const compactValue = React.useMemo(
+    () => ({ open, setOpen, contentId }),
+    [open, setOpen, contentId],
+  );
+
+  if (isCompactViewport) {
+    return (
+      <CompactSubContext.Provider value={compactValue}>
+        {children}
+      </CompactSubContext.Provider>
+    );
+  }
+
+  return (
+    <DropdownMenuPrimitive.Sub
+      open={controlledOpen}
+      defaultOpen={defaultOpen}
+      onOpenChange={onOpenChange}
+    >
+      {children}
+    </DropdownMenuPrimitive.Sub>
+  );
+}
 
 const DropdownMenuSubTrigger = React.forwardRef<
   React.ComponentRef<typeof DropdownMenuPrimitive.SubTrigger>,
@@ -614,14 +671,48 @@ const DropdownMenuSubTrigger = React.forwardRef<
       children,
       onPointerEnter: callerPointerEnter,
       onKeyDown: callerKeyDown,
+      disabled,
       ...props
     },
     ref,
   ) => {
+    const compactSub = React.useContext(CompactSubContext);
+    const { isCompactViewport } = useResponsiveMenu();
     const { hoverProps } = useMenuItemHover({
       onPointerEnter: callerPointerEnter,
       onKeyDown: callerKeyDown,
     });
+
+    if (isCompactViewport && compactSub !== null) {
+      return (
+        <button
+          ref={ref as React.RefCallback<HTMLButtonElement> | null}
+          type="button"
+          role="menuitem"
+          aria-haspopup="menu"
+          aria-expanded={compactSub.open}
+          aria-controls={compactSub.open ? compactSub.contentId : undefined}
+          disabled={disabled}
+          data-state={compactSub.open ? "open" : "closed"}
+          data-disabled={disabled ? "" : undefined}
+          className={cn(
+            "relative flex w-full cursor-default select-none items-center gap-2 rounded-sm px-2 py-2 text-left text-xs outline-none transition-colors focus:bg-state-hover focus:text-foreground active:bg-state-active active:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
+            inset && "pl-8",
+            className,
+          )}
+          onClick={() => compactSub.setOpen(!compactSub.open)}
+        >
+          {children}
+          <Icon
+            name="ChevronRight"
+            className={cn(
+              "ml-auto transition-transform",
+              compactSub.open && "rotate-90",
+            )}
+          />
+        </button>
+      );
+    }
 
     return (
       <DropdownMenuPrimitive.SubTrigger
@@ -633,6 +724,7 @@ const DropdownMenuSubTrigger = React.forwardRef<
           inset && "pl-8",
           className,
         )}
+        disabled={disabled}
         {...props}
         {...hoverProps}
       >
@@ -648,19 +740,44 @@ DropdownMenuSubTrigger.displayName =
 const DropdownMenuSubContent = React.forwardRef<
   React.ComponentRef<typeof DropdownMenuPrimitive.SubContent>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.SubContent>
->(({ className, ...props }, ref) => (
-  <DropdownMenuPrimitive.SubContent
-    ref={ref}
-    // Sub menus portal beside the root content, not inside it — stamp them
-    // too so plugin CSS reaches sub-menu items (see portal-scope.ts).
-    {...usePortalScopeProps()}
-    className={cn(
-      "z-50 min-w-28 overflow-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
-      className,
-    )}
-    {...props}
-  />
-));
+>(({ className, children, ...props }, ref) => {
+  const compactSub = React.useContext(CompactSubContext);
+  const { isCompactViewport } = useResponsiveMenu();
+  // Unconditional (rules of hooks); only the desktop branch portals.
+  const scopeProps = usePortalScopeProps();
+
+  if (isCompactViewport && compactSub !== null) {
+    if (!compactSub.open) return null;
+    // Inline, under its trigger: the drawer already scrolls, so the desktop
+    // max-height cap would only nest a second scroller inside it.
+    return (
+      <div
+        ref={ref}
+        id={compactSub.contentId}
+        role="group"
+        className="ml-4 flex flex-col gap-0.5 border-l border-border pl-1 animate-in fade-in-0 slide-in-from-top-1 duration-150"
+      >
+        {children}
+      </div>
+    );
+  }
+
+  return (
+    <DropdownMenuPrimitive.SubContent
+      ref={ref}
+      // Sub menus portal beside the root content, not inside it — stamp them
+      // too so plugin CSS reaches sub-menu items (see portal-scope.ts).
+      {...scopeProps}
+      className={cn(
+        "z-50 min-w-28 overflow-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
+        className,
+      )}
+      {...props}
+    >
+      {children}
+    </DropdownMenuPrimitive.SubContent>
+  );
+});
 DropdownMenuSubContent.displayName =
   DropdownMenuPrimitive.SubContent.displayName;
 

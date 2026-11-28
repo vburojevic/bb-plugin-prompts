@@ -69,7 +69,9 @@ export function describeQueue(
   const kind: QueueStateKind =
     failed > 0
       ? "failed"
-      : data.paused && (armed > 0 || scheduledPrompts.length > 0)
+      : // A hold only stops armed prompts: a scheduled send fires on the
+        // clock while paused, so a hold with nothing armed says nothing.
+        data.paused && armed > 0
         ? "paused"
         : armed > 0
           ? "armed"

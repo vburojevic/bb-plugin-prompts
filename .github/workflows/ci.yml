@@ -31,11 +31,6 @@ jobs:
       - name: Install
         run: npm ci
 
-      # The SDK's test harness imports cron-parser, an optional peer that
-      # package.json does not declare yet. Installed here without saving.
-      - name: Install the test harness peer
-        run: npm install --no-save cron-parser@^5.5.0
-
       - name: Typecheck
         run: npm run typecheck
 

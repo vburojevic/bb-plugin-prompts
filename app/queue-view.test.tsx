@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { QueueView } from "./queue-view";
+import { resetQueueStore } from "./shared";
 import { createBackend } from "./backend.test-support";
 
 // Every phrase here is invented demo text.
@@ -31,7 +32,10 @@ async function queued(call: (method: string, input?: unknown) => Promise<unknown
   };
 }
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  resetQueueStore();
+});
 
 describe("QueueView", () => {
   it("queues what the user writes on this thread, armed when asked", async () => {

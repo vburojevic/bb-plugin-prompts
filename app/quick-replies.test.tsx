@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { QuickReplies } from "./quick-replies";
@@ -144,16 +144,40 @@ const hover = (element: Element, pointerType = "mouse") => {
   fireEvent.mouseEnter(element);
 };
 const BEST = "Send: fix the date parser first, then rerun the import tests";
+/**
+ * Let `ms` pass on the fake clock, flushing the React work it sets off. The
+ * row's hover, long-press and lift-grace delays are real setTimeouts; these
+ * tests used to sleep through them, several seconds per run.
+ */
+const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+/** Longer than the hover-open and long-press delays. */
+const OPEN_DELAY = 600;
 /** The open chip details, if any. */
 const details = () => document.querySelector<HTMLElement>("[data-quick-reply-details]");
-const findDetails = () => waitFor(() => expect(details()).not.toBeNull()).then(() => within(details()!));
+const findDetails = async () => {
+  await wait(OPEN_DELAY);
+  await waitFor(() => expect(details()).not.toBeNull());
+  return within(details()!);
+};
 const chipTexts = (slot: Slot) => chips(slot).map((button) => button.textContent);
 const calls = (slot: Slot, method: string) =>
   (slot.inspection.rpcCalls as { method: string; input: unknown }[]).filter(
     (call) => call.method === method,
   );
 
-afterEach(cleanup);
+// Fake setTimeout and friends only, and let the fake clock follow the real one
+// so testing-library's own polling still moves; each delay a test waits on is
+// skipped with `wait`.
+beforeEach(() => {
+  vi.useFakeTimers({
+    shouldAdvanceTime: true,
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe("QuickReplies, without AI", () => {
   it("offers learned follow-ups and the any-time chips after a finished turn", async () => {
@@ -235,13 +259,13 @@ describe("QuickReplies, without AI", () => {
 
   it("hides while the agent waits on an answer", async () => {
     const { slot } = render({ pending: true });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await wait(20);
     expect(slot.queryByRole("toolbar")).toBeNull();
   });
 
   it("renders nothing when switched off", async () => {
     const { slot } = render({ settings: { quickReplies: false } });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await wait(20);
     expect(slot.queryByRole("toolbar")).toBeNull();
   });
 });
@@ -313,6 +337,7 @@ describe("QuickReplies, with AI", () => {
   it("puts a reply in the composer to edit instead of sending it", async () => {
     const { slot } = render({ ai: { status: "ready", replies: AI_REPLIES } });
     hover(await slot.findByRole("button", { name: "Send: fix the date parser first, then rerun the import tests" }));
+    await wait(OPEN_DELAY);
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
     await waitFor(() =>
       expect(slot.inspection.composer.text).toBe(
@@ -325,6 +350,7 @@ describe("QuickReplies, with AI", () => {
   it("drops a dismissed reply, passes best on and remembers the dismissal", async () => {
     const { slot } = render({ ai: { status: "ready", replies: AI_REPLIES } });
     hover(await slot.findByRole("button", { name: "Send: fix the date parser first, then rerun the import tests" }));
+    await wait(OPEN_DELAY);
     fireEvent.click(await screen.findByRole("button", { name: "Dismiss: Fix the parser first" }));
     await waitFor(() =>
       expect(chipTexts(slot)[0]?.replace(/⌥\d|Alt\+\d/, "")).toBe("Show the failing case"),
@@ -355,9 +381,10 @@ describe("QuickReplies, with AI", () => {
     const { slot } = render({ compact: true, ai: { status: "ready", replies: AI_REPLIES } });
     const best = await slot.findByRole("button", { name: BEST });
     fireEvent.pointerDown(best, { pointerType: "touch" });
-    const others = await screen.findByRole("button", { name: "Suggest others" }, { timeout: 2_000 });
+    await wait(OPEN_DELAY);
+    const others = await screen.findByRole("button", { name: "Suggest others" });
     fireEvent.pointerUp(window, { pointerType: "touch" });
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    await wait(450);
     fireEvent.click(others);
     await waitFor(() =>
       expect(calls(slot, "aiQuickReplies").some((call) => (call.input as { refresh: boolean }).refresh)).toBe(true),
@@ -369,12 +396,12 @@ describe("QuickReplies, with AI", () => {
     const best = await slot.findByRole("button", { name: BEST });
     fireEvent.pointerDown(best, { pointerType: "touch", clientX: 40, clientY: 20 });
     fireEvent.pointerMove(best, { pointerType: "touch", clientX: 70, clientY: 22 });
-    await new Promise((resolve) => setTimeout(resolve, 650));
+    await wait(650);
     expect(details()).toBeNull();
     fireEvent.pointerUp(best, { pointerType: "touch" });
     fireEvent.pointerDown(best, { pointerType: "touch", clientX: 40, clientY: 20 });
     fireEvent.scroll(slot.getByRole("toolbar"));
-    await new Promise((resolve) => setTimeout(resolve, 650));
+    await wait(650);
     expect(details()).toBeNull();
     fireEvent.pointerUp(best, { pointerType: "touch" });
     // A still finger, or one that shakes a few pixels, still opens it.
@@ -400,14 +427,15 @@ describe("QuickReplies, with AI", () => {
     const { slot } = render({ compact: true, ai: { status: "ready", replies: AI_REPLIES } });
     const best = await slot.findByRole("button", { name: BEST });
     fireEvent.pointerDown(best, { pointerType: "touch" });
-    const send = await screen.findByRole("button", { name: "Send" }, { timeout: 2_000 });
+    await wait(OPEN_DELAY);
+    const send = await screen.findByRole("button", { name: "Send" });
     // The finger lifts over the sheet's Send: that tap does nothing.
     fireEvent.pointerUp(window, { pointerType: "touch" });
     fireEvent.click(send);
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await wait(100);
     expect(slot.inspection.composer.submits).toHaveLength(0);
     // A real tap a moment later sends.
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    await wait(450);
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(slot.inspection.composer.submits).toHaveLength(1));
   });
@@ -437,6 +465,7 @@ describe("QuickReplies, with AI", () => {
       ]),
     );
     hover(slot.getByRole("button", { name: "Add to draft: fix the date parser first, then rerun the import tests" }));
+    await wait(OPEN_DELAY);
     expect(await screen.findByText("Completes your draft")).toBeTruthy();
     fireEvent.click(slot.getByRole("button", { name: "Add to draft: fix all failing tests" }));
     await waitFor(() => expect(slot.inspection.composer.text).toBe("fix all failing tests"));
@@ -466,7 +495,7 @@ describe("QuickReplies, with AI", () => {
 
   it("stays out of the way while the agent works, and never asks the model there", async () => {
     const { slot } = render({ isRunning: true, status: "active", ai: { status: "ready", replies: AI_REPLIES } });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await wait(100);
     expect(slot.container.querySelector("[data-quick-replies]")).toBeNull();
     expect(calls(slot, "aiQuickReplies")).toHaveLength(0);
   });
@@ -482,6 +511,7 @@ describe("QuickReplies, with AI", () => {
     hover(
       await slot.findByRole("button", { name: "Add to draft: fix the date parser first, then rerun the import tests" }),
     );
+    await wait(OPEN_DELAY);
     expect(await screen.findByRole("button", { name: "Add to draft" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
   });
@@ -493,14 +523,14 @@ describe("QuickReplies, with AI", () => {
     fireEvent.pointerDown(best, { pointerType: "mouse" });
     fireEvent.click(best);
     await waitFor(() => expect(slot.inspection.composer.submits).toHaveLength(1));
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await wait(500);
     expect(details()).toBeNull();
   });
 
   it("opens no details when a touch enters a chip", async () => {
     const { slot } = render({ ai: { status: "ready", replies: AI_REPLIES } });
     hover(await slot.findByRole("button", { name: BEST }), "touch");
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await wait(500);
     expect(details()).toBeNull();
   });
 
@@ -528,6 +558,7 @@ describe("QuickReplies, with AI", () => {
   it("offers Dismiss on the user's own chips too", async () => {
     const { slot } = render({ settings: { quickRepliesAi: "off" } });
     hover(await slot.findByRole("button", { name: "Send: progress?" }));
+    await wait(OPEN_DELAY);
     expect(await screen.findByRole("button", { name: "Dismiss: Progress" })).toBeTruthy();
   });
 
@@ -546,13 +577,15 @@ describe("QuickReplies, with AI", () => {
 
   it("keeps keyboard focus on regenerate while the new picks load and land", async () => {
     const { slot } = render({ ai: { status: "ready", replies: AI_REPLIES }, aiDelayMs: 300 });
-    const again = await slot.findByRole("button", { name: "Suggest again" }, { timeout: 2_000 });
-    await slot.findByRole("button", { name: BEST }, { timeout: 2_000 });
+    await wait(300);
+    const again = await slot.findByRole("button", { name: "Suggest again" });
+    await slot.findByRole("button", { name: BEST });
     again.focus();
     fireEvent.click(again);
     expect(await slot.findByRole("status")).toBeTruthy();
     expect(document.activeElement).toBe(again);
-    await slot.findByRole("button", { name: BEST }, { timeout: 2_000 });
+    await wait(300);
+    await slot.findByRole("button", { name: BEST });
     expect(document.activeElement).toBe(again);
   });
 

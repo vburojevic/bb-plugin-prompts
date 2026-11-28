@@ -61,6 +61,8 @@ export interface AiServiceDeps {
   run(request: ModelRequest, signal: AbortSignal): Promise<string>;
   kvGet(key: string): Promise<unknown>;
   kvSet(key: string, value: unknown): Promise<void>;
+  kvDelete(key: string): Promise<void>;
+  kvList(prefix: string): Promise<string[]>;
   /** Announce that a thread's replies changed. */
   publish(threadId: string, projectId: string | null): void;
   log: { info(message: string): void; warn(message: string): void };
@@ -128,12 +130,22 @@ export function createAiReplies(deps: AiServiceDeps) {
     const startedAt = now();
     let projectId: string | null = null;
     try {
-      const meta = await deps.thread(threadId);
+      // The thread, the user's habits and the provider's models are three
+      // independent reads; only the catalog waits, on the thread's provider.
+      const [[meta, catalog], learned] = await Promise.all([
+        deps.thread(threadId).then(
+          async (row) =>
+            [
+              row,
+              row?.providerId ? await deps.catalog(row.providerId).catch(() => null) : null,
+            ] as const,
+        ),
+        deps.habits(),
+      ]);
       if (!meta?.providerId) throw new Error("This thread has no provider to ask");
       projectId = meta.projectId;
-      const habits = rankHabits(await deps.habits(), deps.feedback(meta.projectId));
+      const habits = rankHabits(learned, deps.feedback(meta.projectId));
       const snippets = deps.snippets(meta.projectId);
-      const catalog = await deps.catalog(meta.providerId).catch(() => null);
       const model = smallModelFor(meta.providerId, catalog, deps.overrides());
       entry.model = model;
       const prompt = buildSuggestPrompt({
@@ -235,13 +247,44 @@ export function createAiReplies(deps: AiServiceDeps) {
     return view(fresh);
   }
 
+  /**
+   * Drop a thread's replies, in memory and saved: the thread was archived or
+   * deleted, and nothing will read them again.
+   */
+  async function forget(threadId: string): Promise<void> {
+    entries.get(threadId)?.controller?.abort();
+    entries.delete(threadId);
+    await deps.kvDelete(KV_PREFIX + threadId);
+  }
+
+  /**
+   * Drop saved replies whose thread is gone. `live` answers which of up to
+   * 200 thread ids are still open, or null when it could not tell; those are
+   * kept.
+   */
+  async function sweep(live: (threadIds: string[]) => Promise<ReadonlySet<string> | null>): Promise<number> {
+    const ids = (await deps.kvList(KV_PREFIX)).map((key) => key.slice(KV_PREFIX.length)).filter(Boolean);
+    let dropped = 0;
+    for (let start = 0; start < ids.length; start += 200) {
+      const batch = ids.slice(start, start + 200);
+      const open = await live(batch).catch(() => null);
+      if (open === null || deps.isDisposed()) continue;
+      for (const threadId of batch) {
+        if (open.has(threadId) || entries.has(threadId)) continue;
+        await deps.kvDelete(KV_PREFIX + threadId).catch(() => {});
+        dropped += 1;
+      }
+    }
+    return dropped;
+  }
+
   /** Stop every generation; the plugin is unloading. */
   function dispose(): void {
     for (const entry of entries.values()) entry.controller?.abort();
     entries.clear();
   }
 
-  return { read, dispose };
+  return { read, forget, sweep, dispose };
 }
 
 export type AiReplies = ReturnType<typeof createAiReplies>;
