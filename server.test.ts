@@ -1,7 +1,8 @@
 // End-to-end tests for the wiring: rpc handlers, the idle timer, thread
 // lifecycle, the native-queue bridge, the CLI, and the agent tools.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import plugin from "./server";
+import { readFileSync, readdirSync } from "node:fs";
+import plugin, { AGENT_SKILLS } from "./server";
 import { createFakeHost, type FakeHarness } from "./lib/test-host";
 
 function idleEvent(harness: FakeHarness, threadId: string) {
@@ -541,9 +542,10 @@ describe("the agent's view", () => {
     const text = harness.instructionsFor({ threadId: "t1", projectId: "prj_1" });
     expect(text).toContain("1 follow-up prompt");
     expect(text).toContain("queued for this project");
+    expect(text).not.toMatch(/prompts_/);
   });
 
-  it("registers the tools an agent needs to stash and reuse prompts", async () => {
+  it("still registers its five tools, which configure() then offers to no agent", async () => {
     const harness = await setup();
     expect(harness.toolNames().sort()).toEqual([
       "prompts_list",
@@ -552,6 +554,18 @@ describe("the agent's view", () => {
       "prompts_snippet_save",
       "prompts_snippets",
     ]);
+  });
+
+  // The queue and snippets are the person's own: agents are offered none of the tools, the manifest's skills stay
+  // (configure() must name them exactly, or bb drops them), and the queued-prompt note names no tool.
+  it("offers agents none of its tools, keeps its skills and points at no tool", async () => {
+    const harness = await setup();
+    const manifestSkills = readdirSync(new URL("./skills", import.meta.url))
+      .map((dir) => readFileSync(new URL(`./skills/${dir}/SKILL.md`, import.meta.url), "utf8").match(/^name:\s*(.+)$/m)?.[1].trim())
+      .filter((name): name is string => Boolean(name))
+      .sort();
+    expect(harness.agentSelection()).toEqual({ tools: [], skills: manifestSkills });
+    expect([...AGENT_SKILLS].sort()).toEqual(manifestSkills);
   });
 
   it("queues from a tool call without sending anything", async () => {

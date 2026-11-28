@@ -145,9 +145,9 @@ with the varying parts already turned into tokens.
 </tr>
 </table>
 
-> [!TIP]
-> Tell an agent "later" and it stashes the follow-up with `prompts_queue`
-> instead of starting it or forgetting it.
+> [!NOTE]
+> The queue and snippets are yours alone. Agents are not offered the plugin's
+> tools; they only see how many prompts are waiting.
 
 ## Scopes: where a prompt lives
 
@@ -363,9 +363,9 @@ text beginning with a dash.
 <summary><b>Agent tools</b></summary>
 <br>
 
-`prompts_queue`, `prompts_list`, `prompts_snippets`, `prompts_snippet_get`,
-`prompts_snippet_save`. The point of the first one: when you tell an agent
-"later", it stashes the follow-up instead of starting it or forgetting it.
+The plugin registers `prompts_queue`, `prompts_list`, `prompts_snippets`,
+`prompts_snippet_get` and `prompts_snippet_save`, but offers them to no agent:
+the queue and snippets are yours.
 
 Agents also see a short instruction block naming how many prompts are waiting
 for the thread and the project.
