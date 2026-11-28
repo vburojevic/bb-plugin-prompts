@@ -22,6 +22,8 @@ export interface ThreadInfo {
   title: string | null;
   titleFallback: string | null;
   status: string;
+  /** Set once the thread is archived. */
+  archivedAt?: number | null;
 }
 
 export interface ProjectInfo {
@@ -343,21 +345,25 @@ export function createOperations(deps: OperationsDeps) {
     const projectId =
       ref.projectId ??
       (ref.scope === "global" ? null : await resolveProjectId(ref.threadId ?? null));
-    let queued = 0;
-    for (const snippet of snippets) {
-      try {
-        store.addPrompt({
-          text: snippet.body,
-          scope: ref.scope,
-          threadId: ref.threadId ?? null,
-          projectId,
-          autoSend: false,
-        });
-        store.touchSnippet(snippet.id);
-        queued += 1;
-      } catch (error) {
-        return { queued, error: errorText(error) };
-      }
+    // All or nothing: one transaction, so a failure part way through never
+    // leaves half a checklist queued.
+    let queued: number;
+    try {
+      queued = store.transaction(() => {
+        for (const snippet of snippets) {
+          store.addPrompt({
+            text: snippet.body,
+            scope: ref.scope,
+            threadId: ref.threadId ?? null,
+            projectId,
+            autoSend: false,
+          });
+          store.touchSnippet(snippet.id);
+        }
+        return snippets.length;
+      });
+    } catch (error) {
+      return { queued: 0, error: errorText(error) };
     }
     notify({
       topic: "queue",

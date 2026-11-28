@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   clusterPrompts,
+  createTrigramCache,
+  filterSuggestions,
   isMachinePrompt,
   keywordsFor,
   normalize,
@@ -10,6 +12,7 @@ import {
   suggestionKey,
   templateFromVariants,
   titleFor,
+  wordFrequency,
   type HistoryPrompt,
 } from "./suggest";
 
@@ -366,5 +369,48 @@ describe("scale", () => {
     await clusterPrompts(history(...texts), undefined, { yieldEvery: 50 });
     clearInterval(interval);
     expect(ticks).toBeGreaterThan(0);
+  });
+});
+
+describe("memory and responsiveness", () => {
+  it("counts spellings without holding the event loop", async () => {
+    const prompts = history(...Array.from({ length: 2_000 }, (_, index) => `ship build ${index % 7}`));
+    let breathed = false;
+    setImmediate(() => {
+      breathed = true;
+    });
+    const counts = await wordFrequency(prompts, { yieldEvery: 100 });
+    expect(breathed).toBe(true);
+    expect(counts.get("ship")).toBe(2_000);
+
+    // With yielding off it finishes inside one turn of the loop.
+    let early = false;
+    setImmediate(() => {
+      early = true;
+    });
+    await wordFrequency(prompts, { yieldEvery: 0 });
+    expect(early).toBe(false);
+  });
+
+  it("keeps trigram sets in the run's own cache, not the module", async () => {
+    const cache = createTrigramCache();
+    const texts = ["deploy the api to staging", "deploy the web app to staging", "write the changelog"];
+    await clusterPrompts(history(...texts), undefined, { trigramCache: cache });
+    expect(cache.size).toBe(3);
+
+    // A filter pass handed the same cache reuses those sets.
+    const suggestion = {
+      key: "sg_1",
+      title: "Deploy",
+      body: "deploy the api to staging",
+      keywords: "",
+      count: 3,
+      lastSeenAt: 1,
+      variants: [],
+      variantCount: 0,
+      tokens: [],
+    };
+    filterSuggestions([suggestion], { existingBodies: ["write the changelog"], trigramCache: cache });
+    expect(cache.size).toBe(3);
   });
 });

@@ -11,7 +11,11 @@
 // - Nav panel: the manager, with every queue and the snippet library.
 //
 // Queue prompts consume on inject (undo restores); snippets never consume.
-import { definePluginApp, useBbContext } from "@get-bb/plugin-sdk/app";
+import {
+  definePluginApp,
+  experimental_useTabVisible,
+  useBbContext,
+} from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import { ArmedBanner, QueueButton, SnippetsButton } from "./app/composer";
 import { QUICK_REPLY_SHORTCUTS, QuickReplies, runQuickReply } from "./app/quick-replies";
@@ -24,15 +28,22 @@ import {
   previewText,
 } from "./app/shared";
 
-/** The side-panel tab: the same view, minus the composer it would insert into. */
+/**
+ * The side-panel tab: the same view, minus the composer it would insert into.
+ * bb keeps the tab mounted while the panel is closed or another tab shows, so
+ * it stops reading then, and catches up when it is shown again. Staying
+ * mounted keeps a half-written prompt and the chosen tab.
+ */
 function QueuePanel({ threadId }: { threadId: string }) {
   const { projectId } = useBbContext();
+  const visible = experimental_useTabVisible();
   return (
     <QueueView
       threadId={threadId}
       projectId={projectId}
       onInsertText={null}
       listClassName="max-h-none"
+      active={visible}
     />
   );
 }

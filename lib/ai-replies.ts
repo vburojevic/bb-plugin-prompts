@@ -232,6 +232,38 @@ export function buildSuggestPrompt(input: SuggestPromptInput): string {
   ].join("\n");
 }
 
+/**
+ * The shape the prompt asks for, as a JSON Schema the CLIs enforce
+ * (`--json-schema`, `--output-schema`). Every property is required and
+ * nothing else is allowed, which Codex's strict mode needs; the optional ones
+ * take null. The parser below still checks every field, so a CLI that ignores
+ * the schema costs nothing.
+ */
+export const REPLY_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["replies"],
+  properties: {
+    replies: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["kind", "label", "text", "why", "topic", "best", "snippet"],
+        properties: {
+          kind: { type: "string", enum: ["answer", "ai", "habit", "snippet"] },
+          label: { type: "string" },
+          text: { type: "string" },
+          why: { type: "string" },
+          topic: { type: ["string", "null"] },
+          best: { type: "boolean" },
+          snippet: { type: ["string", "null"] },
+        },
+      },
+    },
+  },
+} as const;
+
 // ---------------------------------------------------------------------------
 // Reading the model's answer back.
 

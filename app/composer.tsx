@@ -10,12 +10,14 @@ import {
 } from "react";
 import { useBbNavigate, useComposer } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
+import { run } from "./actions";
 import { describeQueue, type PillTone } from "./queue-state";
 import { QueueView } from "./queue-view";
 import {
   previewText,
   useComposerProjectId,
   useComposerThreadId,
+  useDirectRpcPluginId,
   useQueue,
   usePromptSignal,
 } from "./shared";
@@ -165,6 +167,7 @@ export function QueueButton() {
   const projectId = useComposerProjectId();
   const [open, setOpen] = useState(false);
   const { data } = useQueue({ threadId, projectId });
+  useDirectRpcPluginId();
   const insertText = useInsertText(useCallback(() => setOpen(false), []));
 
   // Surface auto-send failures as toasts wherever a composer is mounted.
@@ -241,6 +244,7 @@ export function SnippetsButton() {
   const threadId = useComposerThreadId();
   const projectId = useComposerProjectId();
   const [open, setOpen] = useState(false);
+  useDirectRpcPluginId();
   const insertText = useInsertText(useCallback(() => setOpen(false), []));
 
   return (
@@ -312,9 +316,10 @@ export function ArmedBanner() {
         variant="ghost"
         className="h-5 shrink-0 px-1.5 text-xs"
         onClick={() =>
-          void rpc
-            .call("setPaused", { threadId, paused: !data.paused })
-            .then(refresh)
+          void run(
+            () => rpc.call("setPaused", { threadId, paused: !data.paused }),
+            data.paused ? "Could not resume auto-send" : "Could not pause auto-send",
+          ).then(refresh)
         }
       >
         {data.paused ? "Resume" : "Pause"}
@@ -324,9 +329,13 @@ export function ArmedBanner() {
         variant="ghost"
         className="h-5 shrink-0 px-1.5 text-xs"
         onClick={() =>
-          void rpc.call("disarmThread", { threadId }).then(() => {
+          void run(
+            () => rpc.call("disarmThread", { threadId }),
+            "Could not disarm auto-send",
+          ).then((result) => {
             refresh();
-            toast("Auto-send disarmed — prompts stay queued");
+            if (result !== undefined)
+              toast("Auto-send disarmed — prompts stay queued");
           })
         }
       >

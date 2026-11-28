@@ -16,9 +16,12 @@
 // A thread ending is not the end of its prompts: they move to the project's
 // queue, so the next session in that project still has the user's writing.
 import { execFile } from "node:child_process";
-import { readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { constants as fsConstants } from "node:fs";
+import { access, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
 import {
   parseModelOverrides,
   rankHabits,
@@ -27,11 +30,24 @@ import {
 } from "./lib/ai-replies";
 import { createAiReplies, type ModelRequest, type ThreadMeta } from "./lib/ai-service";
 import { rpcContract } from "./lib/contract";
-import { createModelRunner } from "./lib/model-runner";
+import {
+  createCliLocator,
+  createHiddenRunner,
+  createModelRunner,
+  HELPER_TITLE,
+  orphanHelpers,
+  parseLoginPath,
+  PATH_MARKER,
+  type HelperRow,
+} from "./lib/model-runner";
 import { registerAgentTools } from "./lib/agent-tools";
-import { CLI_COMMANDS, createCliRunner } from "./lib/cli";
+import { createCli } from "./lib/cli";
 import { toHistoryPrompt, type HistoryEntryLike } from "./lib/history";
-import { createMiner } from "./lib/mining";
+import {
+  createArchivedHistoryCache,
+  createMiner,
+  type LoadHistoryOptions,
+} from "./lib/mining";
 import {
   createOperations,
   USED_KEEP,
@@ -41,9 +57,12 @@ import {
 } from "./lib/operations";
 import { errorText } from "./lib/queued-messages";
 import { DEFAULT_AFTER_STOP, DEFAULT_ANY_TIME, labelFor } from "./lib/quick-replies";
-import { createStore, MIGRATIONS, type ScopeRef } from "./lib/store";
+import { createStore, MIGRATIONS, type Prompt, type ScopeRef } from "./lib/store";
 import type { HistoryPrompt } from "./lib/suggest";
 import { parseTokens } from "./lib/template";
+
+/** The manifest's skills (bb.skills defaults to skills/), which configure() must name exactly. */
+export const AGENT_SKILLS = ["prompt-queue"];
 
 export { rpcContract } from "./lib/contract";
 
@@ -70,6 +89,66 @@ const TARGET_LIMIT = 15;
 const TARGET_SCAN = 60;
 /** Upper cap on a single scheduled-send timeout so clock changes and sleep stay accurate. */
 const MAX_SCHEDULE_DELAY_MS = 60 * 60_000;
+/** Threads whose due scheduled prompts are sent at once. */
+const SCHEDULED_SEND_CONCURRENCY = 4;
+/** The longest auto-send idle delay, in seconds. */
+const MAX_IDLE_DELAY_SECONDS = 3_600;
+
+// ---- Settings validation ----
+//
+// Schemas run when a value is saved (the settings page, `bb plugin config`),
+// never on read, so a value stored before they existed still loads; the
+// parsers below stay tolerant of it.
+
+/** Report the first bad line of a one-per-line setting. */
+function linesSchema(check: (line: string) => string | null, maxLines: number) {
+  return z.string().superRefine((value, ctx) => {
+    let counted = 0;
+    const lines = value.split(/\r?\n/);
+    for (const [index, raw] of lines.entries()) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      counted += 1;
+      if (counted > maxLines) {
+        ctx.addIssue({ code: "custom", message: `Keep it to ${maxLines} lines or fewer.` });
+        return;
+      }
+      const problem = check(line);
+      if (problem) {
+        ctx.addIssue({ code: "custom", message: `Line ${index + 1}: ${problem}` });
+        return;
+      }
+    }
+  });
+}
+
+// Trimmed before the pattern: `\s*` on both sides of an optional number
+// backtracks quadratically on a long run of spaces.
+const idleDelaySchema = z
+  .string()
+  .refine(
+    (value) => /^(\d+(\.\d+)?)?$/.test(value.trim()) && Number(value) <= MAX_IDLE_DELAY_SECONDS,
+    "Enter a number of seconds from 0 to 3600.",
+  );
+
+const modelOverridesSchema = linesSchema((line) => {
+  const eq = line.indexOf("=");
+  const provider = eq === -1 ? "" : line.slice(0, eq).trim();
+  const model = eq === -1 ? "" : line.slice(eq + 1).trim();
+  return /^[\w.-]+$/.test(provider) && /^[\w.:/@-]+$/.test(model)
+    ? null
+    : "write provider = model, for example claude-code = claude-haiku-5-5.";
+}, 20);
+
+const replyListSchema = linesSchema((line) => {
+  const bar = line.indexOf("|");
+  const label = bar === -1 ? "" : line.slice(0, bar).trim();
+  const text = (bar === -1 ? line : line.slice(bar + 1)).trim();
+  if (!text) return "add the text to send after the |.";
+  if (label.length > 80) return "keep the label to 80 characters.";
+  if (text.length > 2_000) return "keep the text to 2000 characters.";
+  return null;
+}, 20);
 
 export default function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
@@ -78,8 +157,12 @@ export default function plugin(bb: BbPluginApi) {
 
   const settings = bb.settings.define({
     autoSendDelaySeconds: {
+      // Stays a string: it was one when it shipped, and values saved then
+      // must keep loading. The schema holds new saves to 0-3600 seconds.
       type: "string",
       label: "Auto-send idle delay (seconds)",
+      description: "How long a thread stays idle before an armed prompt sends, from 0 to 3600.",
+      experimental_schema: idleDelaySchema,
       default: String(DEFAULT_IDLE_DELAY_SECONDS),
     },
     threadEnd: {
@@ -118,6 +201,7 @@ export default function plugin(bb: BbPluginApi) {
       description:
         "One per line: provider = model, for example claude-code = claude-haiku-5-5. Leave empty to use each provider's fastest model.",
       experimental_multiline: true,
+      experimental_schema: modelOverridesSchema,
       default: "",
     },
     quickReplyTap: {
@@ -135,6 +219,7 @@ export default function plugin(bb: BbPluginApi) {
       description:
         "One per line: Label | text to send, or just the text. After a failure the first one retries the failed turn.",
       experimental_multiline: true,
+      experimental_schema: replyListSchema,
       default: DEFAULT_AFTER_STOP,
     },
     quickRepliesAfterDone: {
@@ -143,6 +228,7 @@ export default function plugin(bb: BbPluginApi) {
       description:
         "One per line. Shown when AI suggestions are off or could not answer. Leave empty to show the short prompts you type most, learned from prompt history on this machine (needs snippet suggestions on).",
       experimental_multiline: true,
+      experimental_schema: replyListSchema,
       default: "",
     },
     quickRepliesAnyTime: {
@@ -150,6 +236,7 @@ export default function plugin(bb: BbPluginApi) {
       label: "Without AI suggestions",
       description: "One per line. Shown after your usual chips when AI suggestions are off or could not answer, and offered as you type.",
       experimental_multiline: true,
+      experimental_schema: replyListSchema,
       default: DEFAULT_ANY_TIME,
     },
   });
@@ -177,7 +264,7 @@ export default function plugin(bb: BbPluginApi) {
     // genuinely unparseable value falls back to the default.
     idleDelayMs =
       Number.isFinite(seconds) && seconds >= 0
-        ? Math.min(seconds, 3_600) * 1_000
+        ? Math.min(seconds, MAX_IDLE_DELAY_SECONDS) * 1_000
         : DEFAULT_IDLE_DELAY_SECONDS * 1_000;
     threadEndMode = values.threadEnd === "delete" ? "delete" : "promote";
     mineHistory = values.mineHistory !== "off";
@@ -317,23 +404,28 @@ export default function plugin(bb: BbPluginApi) {
     return results;
   }
 
+  // Archived threads take no new prompts, so their history is read once and
+  // reused by every later scan until the user asks for a rescan.
+  const archivedHistory = createArchivedHistoryCache();
+
   /**
    * Every project's and every recent thread's prompt history, flattened and
    * stripped of injected input. One unreadable source is skipped rather than
    * sinking the whole scan.
    */
-  async function loadHistory(): Promise<HistoryPrompt[]> {
+  async function loadHistory({ refresh }: LoadHistoryOptions): Promise<HistoryPrompt[]> {
+    /** A source's prompts, or null when it could not be read. */
     async function read(
       label: string,
       load: () => Promise<HistoryEntryLike[]>,
-    ): Promise<HistoryPrompt[]> {
+    ): Promise<HistoryPrompt[] | null> {
       try {
         const entries = await load();
         return entries.flatMap(toHistoryPrompt);
       } catch (error) {
         if (!disposed)
           bb.log.warn(`prompt history unavailable for ${label}: ${errorText(error)}`);
-        return [];
+        return null;
       }
     }
 
@@ -346,20 +438,34 @@ export default function plugin(bb: BbPluginApi) {
       host.listThreads({ limit: THREAD_SCAN_LIMIT }),
     ]);
 
+    if (refresh) archivedHistory.clear();
+    archivedHistory.retain(threads.map((thread) => thread.id));
+    let reused = 0;
     const [perProject, perThread] = await Promise.all([
-      mapLimit(projects, HISTORY_CONCURRENCY, (project) =>
-        read(project.id, () => host.projectHistory(project.id, HISTORY_LIMIT)),
+      mapLimit(projects, HISTORY_CONCURRENCY, async (project) =>
+        (await read(project.id, () => host.projectHistory(project.id, HISTORY_LIMIT))) ?? [],
       ),
-      mapLimit(threads, HISTORY_CONCURRENCY, (thread) =>
-        read(thread.id, () => host.threadHistory(thread.id, HISTORY_LIMIT)),
-      ),
+      mapLimit(threads, HISTORY_CONCURRENCY, async (thread) => {
+        const cached = archivedHistory.get(thread);
+        if (cached) {
+          reused += 1;
+          return cached;
+        }
+        const prompts = await read(thread.id, () =>
+          host.threadHistory(thread.id, HISTORY_LIMIT),
+        );
+        if (prompts === null) return [];
+        archivedHistory.set(thread, prompts);
+        return prompts;
+      }),
     ]);
     const fromProjects = perProject.flat();
     const fromThreads = perThread.flat();
     if (!disposed)
       bb.log.info(
         `scanned ${projects.length} projects (${fromProjects.length} prompts) ` +
-          `and ${threads.length} threads (${fromThreads.length} prompts)`,
+          `and ${threads.length} threads (${fromThreads.length} prompts, ` +
+          `${reused} archived from cache)`,
       );
     return [...fromProjects, ...fromThreads];
   }
@@ -386,10 +492,8 @@ export default function plugin(bb: BbPluginApi) {
 
   // ---- AI quick replies ----
   //
-  // Hidden child threads answer when they go idle (or fail); the runner waits
-  // on these. Polling backs the events up, since a child can finish before
-  // its waiter is registered.
-  const childWaiters = new Map<string, { done(error: Error | null): void }>();
+  // The fast path runs the provider's CLI directly (lib/model-runner.ts); a
+  // hidden bb thread answers when the CLI cannot.
 
   async function lastAgentText(threadId: string): Promise<string> {
     const rows = await bb.sdk.threads.events.list({
@@ -419,84 +523,104 @@ export default function plugin(bb: BbPluginApi) {
     return personal.id;
   }
 
-  async function runHidden(request: ModelRequest, signal: AbortSignal): Promise<string> {
-    const { thread } = request;
-    // On the thread's own machine, where its provider is installed and signed
-    // in, in a fresh projectless workspace bb owns: never the user's checkout.
-    // The helper only reads its prompt; a small model that reaches for a tool
-    // anyway finds nothing of the user's to change.
-    const hostId =
-      thread.environmentId === null
-        ? undefined
-        : await bb.sdk.environments
-            .get({ environmentId: thread.environmentId })
-            .then((environment) => (environment as { hostId?: string }).hostId)
-            .catch(() => undefined);
-    const child = await bb.sdk.threads.spawn({
-      projectId: await personalProjectId(),
-      environment: { type: "host", ...(hostId ? { hostId } : {}), workspace: { type: "personal" } },
-      providerId: request.providerId,
-      ...(request.model ? { model: request.model } : {}),
-      ...(request.reasoningLevel ? { reasoningLevel: request.reasoningLevel } : {}),
-      // Not parented: a child reports to its parent, which would put the
-      // suggestions into the conversation they are about.
-      visibility: "hidden",
-      title: "Quick replies",
-      prompt: request.prompt,
-    });
-    const childId = child.id;
-    try {
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const finish = (error: Error | null) => {
-          if (settled) return;
-          settled = true;
-          clearInterval(poll);
-          childWaiters.delete(childId);
-          signal.removeEventListener("abort", onAbort);
-          if (error) reject(error);
-          else resolve();
-        };
-        const onAbort = () => finish(new Error("aborted"));
-        signal.addEventListener("abort", onAbort);
-        childWaiters.set(childId, { done: finish });
-        const poll = setInterval(() => {
-          void bb.sdk.threads
-            .get({ threadId: childId })
-            .then((row) => {
-              const status = (row as { status?: string }).status;
-              if (status === "idle") finish(null);
-              else if (status === "error") finish(new Error("The helper thread failed"));
-            })
-            .catch(() => {});
-        }, 1_500);
+  /** The helper, and the personal workspace bb made for it, go away at once. */
+  async function removeHelper(childId: string): Promise<void> {
+    const childEnvironment = await bb.sdk.threads
+      .get({ threadId: childId })
+      .then((row) => (row as { environmentId?: string | null }).environmentId ?? null)
+      .catch(() => null);
+    await bb.sdk.threads.stop({ threadId: childId }).catch(() => {});
+    await bb.sdk.threads.delete({ threadId: childId, childThreadsConfirmed: true }).catch(() => {});
+    if (childEnvironment !== null)
+      await bb.sdk.environments.delete({ environmentId: childEnvironment }).catch((error) => {
+        if (!disposed) bb.log.warn(`quick replies: helper workspace cleanup failed: ${errorText(error)}`);
       });
-      return await lastAgentText(childId);
-    } finally {
-      // The helper, and the personal workspace bb made for it, go away at
-      // once: nothing piles up in the thread list or on disk.
-      void (async () => {
-        const childEnvironment = await bb.sdk.threads
-          .get({ threadId: childId })
-          .then((row) => (row as { environmentId?: string | null }).environmentId ?? null)
-          .catch(() => null);
-        await bb.sdk.threads.stop({ threadId: childId }).catch(() => {});
-        await bb.sdk.threads.delete({ threadId: childId, childThreadsConfirmed: true }).catch(() => {});
-        if (childEnvironment !== null)
-          await bb.sdk.environments.delete({ environmentId: childEnvironment }).catch((error) => {
-            if (!disposed) bb.log.warn(`quick replies: helper workspace cleanup failed: ${errorText(error)}`);
-          });
-      })();
-    }
   }
 
-  const runModel = createModelRunner({
-    exec: (commandLine, options) =>
+  const helpers = createHiddenRunner({
+    async spawn(request) {
+      const { thread } = request;
+      // On the thread's own machine, where its provider is installed and
+      // signed in, in a fresh projectless workspace bb owns: never the user's
+      // checkout. The helper only reads its prompt; a small model that reaches
+      // for a tool anyway finds nothing of the user's to change.
+      const hostId =
+        thread.environmentId === null
+          ? undefined
+          : await bb.sdk.environments
+              .get({ environmentId: thread.environmentId })
+              .then((environment) => (environment as { hostId?: string }).hostId)
+              .catch(() => undefined);
+      const child = await bb.sdk.threads.spawn({
+        projectId: await personalProjectId(),
+        environment: { type: "host", ...(hostId ? { hostId } : {}), workspace: { type: "personal" } },
+        providerId: request.providerId,
+        ...(request.model ? { model: request.model } : {}),
+        ...(request.reasoningLevel ? { reasoningLevel: request.reasoningLevel } : {}),
+        // Not parented: a child reports to its parent, which would put the
+        // suggestions into the conversation they are about.
+        visibility: "hidden",
+        title: HELPER_TITLE,
+        prompt: request.prompt,
+      });
+      return child.id;
+    },
+    status: (childId) =>
+      bb.sdk.threads
+        .get({ threadId: childId })
+        .then((row) => (row as { status?: string }).status ?? null),
+    lastText: lastAgentText,
+    cleanup: removeHelper,
+  });
+
+  /** Helpers an earlier load left behind (a crash, a reload mid-turn). */
+  async function sweepHelpers(): Promise<void> {
+    const rows = await bb.sdk.threads.list({
+      projectId: await personalProjectId(),
+      includeHidden: true,
+      originPluginId: bb.pluginId,
+      limit: 200,
+    });
+    const orphans = orphanHelpers(rows as unknown as HelperRow[], Date.now(), helpers.isLive);
+    for (const childId of orphans) {
+      if (disposed) return;
+      await removeHelper(childId);
+    }
+    if (orphans.length > 0 && !disposed)
+      bb.log.info(`quick replies: removed ${orphans.length} leftover helper threads`);
+  }
+
+  // The user's login PATH, learned once, so no turn pays for a login shell.
+  const locator = createCliLocator({
+    loginPath: () =>
       new Promise((resolve) => {
         const shell = process.env.SHELL && /^\/[\w/]+$/.test(process.env.SHELL) ? process.env.SHELL : "/bin/sh";
-        const child = execFile(
+        execFile(
           shell,
-          ["-lc", commandLine],
+          ["-lc", `printf '%s%s%s' '${PATH_MARKER}' "$PATH" '${PATH_MARKER}'`],
+          { cwd: homedir(), env: process.env, timeout: 15_000, maxBuffer: 1024 * 1024 },
+          (error, stdout) => resolve(error ? null : parseLoginPath(String(stdout))),
+        );
+      }),
+    isExecutable: async (file) => {
+      await access(file, fsConstants.X_OK);
+      return (await stat(file)).isFile();
+    },
+    basePath: process.env.PATH,
+    extraDirs: [`${homedir()}/.local/bin`, "/opt/homebrew/bin", "/usr/local/bin"],
+  });
+  // Warm it just after load, so the first turn finds the CLIs ready.
+  const warmTimer = setTimeout(() => void locator.searchPath(), 3_000);
+  warmTimer.unref?.();
+
+  const cliWorkdir = join(tmpdir(), "bb-quick-replies");
+  const runModel = createModelRunner({
+    exec: async (file, args, options) => {
+      await mkdir(options.cwd, { recursive: true });
+      return new Promise((resolve) => {
+        const child = execFile(
+          file,
+          [...args],
           {
             cwd: options.cwd,
             env: options.env as NodeJS.ProcessEnv,
@@ -509,17 +633,26 @@ export default function plugin(bb: BbPluginApi) {
               error && typeof (error as { code?: unknown }).code === "number"
                 ? ((error as { code: number }).code)
                 : error
-                  ? 1
+                  ? null
                   : 0;
-            resolve({ stdout: String(stdout), stderr: String(stderr), code });
+            // A spawn failure (ENOENT, EACCES) prints nothing; say what it was.
+            const spawnError =
+              error && typeof (error as { code?: unknown }).code === "string"
+                ? `${(error as { code: string }).code}: ${error.message}`
+                : "";
+            resolve({ stdout: String(stdout), stderr: `${String(stderr)}${spawnError}`, code });
           },
         );
         child.stdin?.on("error", () => {});
         child.stdin?.end(options.input);
-      }),
-    hidden: runHidden,
+      });
+    },
+    locate: locator.locate,
+    hidden: helpers.run,
     readFile: (path) => readFile(path, "utf8"),
+    writeFile: (path, content) => writeFile(path, content, "utf8"),
     removeFile: (path) => rm(path, { force: true }),
+    workdir: cliWorkdir,
     tmpdir: tmpdir(),
     env: process.env,
     log: bb.log,
@@ -578,14 +711,39 @@ export default function plugin(bb: BbPluginApi) {
     avoid: (projectId) => store.dismissedReplies(projectId),
     catalog: catalogFor,
     overrides: () => modelOverrides,
-    run: runModel,
+    run: runModel.run,
     kvGet: (key) => bb.storage.kv.get(key),
     kvSet: (key, value) => bb.storage.kv.set(key, value as never),
+    kvDelete: (key) => bb.storage.kv.delete(key),
+    kvList: (prefix) => bb.storage.kv.list(prefix),
     publish: (threadId, projectId) =>
       notify({ topic: "quick-replies", kind: "changed", threadId, projectId }),
     log: bb.log,
     isDisposed: () => disposed,
   });
+
+  // Once per load, after startup settles: remove helpers and saved replies an
+  // earlier load left for threads that are gone.
+  async function sweepLeftovers(): Promise<void> {
+    await sweepHelpers().catch((error) => {
+      if (!disposed) bb.log.warn(`quick replies: helper sweep failed: ${errorText(error)}`);
+    });
+    await runModel.sweepAgy().catch(() => 0);
+    const dropped = await ai
+      .sweep(async (threadIds) => {
+        const rows = (await bb.sdk.threads.list({
+          threadIds,
+          includeHidden: true,
+          limit: threadIds.length,
+        })) as unknown as { id: string; archivedAt?: number | null; deletedAt?: number | null }[];
+        return new Set(rows.filter((row) => !row.archivedAt && !row.deletedAt).map((row) => row.id));
+      })
+      .catch(() => 0);
+    if (dropped > 0 && !disposed)
+      bb.log.info(`quick replies: dropped saved replies for ${dropped} ended threads`);
+  }
+  const sweepTimer = setTimeout(() => void sweepLeftovers(), 30_000);
+  sweepTimer.unref?.();
 
   const refOf = (input: {
     scope: "thread" | "project" | "global";
@@ -927,7 +1085,7 @@ export default function plugin(bb: BbPluginApi) {
   }
 
   bb.events.on("thread.idle", ({ thread }) => {
-    childWaiters.get(thread.id)?.done(null);
+    helpers.settle(thread.id, null);
     if (store.countQueued(thread.id) === 0) return;
     notify({
       topic: "queue",
@@ -967,7 +1125,7 @@ export default function plugin(bb: BbPluginApi) {
   // behind a banner promising it will send "when the agent finishes". Hold it
   // explicitly instead: pausing is visible, reversible, and says what happened.
   bb.events.on("thread.failed", ({ thread, error }) => {
-    childWaiters.get(thread.id)?.done(new Error(error ? `The helper thread failed: ${error}` : "The helper thread failed"));
+    helpers.settle(thread.id, new Error(error ? `The helper thread failed: ${error}` : "The helper thread failed"));
     cancelIdleTimer(thread.id);
     bumpEpoch(thread.id);
     if (!store.nextArmed(thread.id)) return;
@@ -989,6 +1147,7 @@ export default function plugin(bb: BbPluginApi) {
   function endThread(thread: { id: string; projectId?: string; title?: string | null; titleFallback?: string | null }): void {
     cancelIdleTimer(thread.id);
     bumpEpoch(thread.id);
+    void ai.forget(thread.id).catch(() => {});
     void operations
       .endThread(thread.id, {
         projectId: thread.projectId ?? null,
@@ -1004,24 +1163,41 @@ export default function plugin(bb: BbPluginApi) {
     // A mine in flight outlives this context by seconds; the flag stops it
     // from logging or publishing through an API that is already gone.
     disposed = true;
+    clearTimeout(sweepTimer);
+    clearTimeout(warmTimer);
+    runModel.dispose();
     ai.dispose();
     clearScheduledTimer();
-    for (const waiter of childWaiters.values()) waiter.done(new Error("aborted"));
+    helpers.dispose();
     for (const timer of idleTimers.values()) clearTimeout(timer);
     idleTimers.clear();
     threadEpoch.clear();
   });
 
   // ---- Scheduled sends: wake on demand for the earliest pending send_at ----
+  //
+  // One thread's due prompts go out in order, one at a time; different threads
+  // send side by side, so one slow thread cannot hold up the rest.
   async function flushScheduled(): Promise<void> {
     if (disposed || flushingScheduled) return;
     flushingScheduled = true;
     try {
+      const byThread = new Map<string, Prompt[]>();
       for (const prompt of store.listDue(Date.now())) {
-        if (disposed) return;
         if (prompt.threadId === null) continue;
-        await operations.sendPrompt(prompt, prompt.threadId, "scheduled");
+        const queue = byThread.get(prompt.threadId) ?? [];
+        queue.push(prompt);
+        byThread.set(prompt.threadId, queue);
       }
+      await mapLimit([...byThread], SCHEDULED_SEND_CONCURRENCY, async ([threadId, prompts]) => {
+        for (const prompt of prompts) {
+          if (disposed) return;
+          await operations.sendPrompt(prompt, threadId, "scheduled").catch((error) => {
+            if (!disposed)
+              bb.log.error(`scheduled send failed for prompt ${prompt.id}: ${errorText(error)}`);
+          });
+        }
+      });
     } catch (error) {
       if (!disposed) bb.log.error(`scheduled send failed: ${errorText(error)}`);
     } finally {
@@ -1038,7 +1214,7 @@ export default function plugin(bb: BbPluginApi) {
     const project =
       projectId === null || projectId === undefined
         ? 0
-        : store.listQueued({ scope: "project", projectId }).length;
+        : store.countQueuedByProject(projectId);
     if (queued === 0 && project === 0) return null;
     const parts: string[] = [];
     if (queued > 0)
@@ -1049,13 +1225,18 @@ export default function plugin(bb: BbPluginApi) {
       );
     if (project > 0)
       parts.push(
-        `${project} more ${project === 1 ? "prompt is" : "prompts are"} queued for this project — ` +
-          `use prompts_list to read them before proposing what to do next.`,
+        `${project} more ${project === 1 ? "prompt is" : "prompts are"} queued for this project; ` +
+          `the user sends them from the Prompts queue.`,
       );
     return parts.join(" ");
   });
 
+  // The prompts_* tools stay registered but are offered to no agent: the queue and snippets are the person's own,
+  // used from the composer, the panel and `bb prompts`, and agents queue through bb's prompt queue instead. Every
+  // tool offered also costs room in Antigravity, which leaves out the largest tools past about 20,000 bytes.
+  // configure() must still name the manifest's skills, or bb drops them too.
   registerAgentTools(bb, { store, operations, notify });
+  bb.agents.configure(() => ({ tools: [], skills: AGENT_SKILLS }));
 
   // ---- @snippet mentions: reference a saved prompt, resolved at send time ----
   bb.ui.registerMentionProvider({
@@ -1092,11 +1273,5 @@ export default function plugin(bb: BbPluginApi) {
   });
 
   // ---- CLI: bb prompts ----
-  bb.cli.register({
-    name: "prompts",
-    summary:
-      "Prompt queue + snippets: stash prompts, auto-send on idle, reusable templates",
-    commands: [...CLI_COMMANDS],
-    run: createCliRunner({ store, operations, miner, notify }),
-  });
+  bb.cli.register(createCli({ store, operations, miner, notify }));
 }

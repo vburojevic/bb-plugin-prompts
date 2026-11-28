@@ -38,8 +38,13 @@ export interface QuickReplyRead {
   learned: LearnedReply[];
 }
 
+export interface LoadHistoryOptions {
+  /** The user asked for a rescan: read every source again, cached or not. */
+  refresh: boolean;
+}
+
 export interface MinerDeps {
-  loadHistory(): Promise<HistoryPrompt[]>;
+  loadHistory(options: LoadHistoryOptions): Promise<HistoryPrompt[]>;
   /** Bodies of snippets that already exist — read fresh on every filter pass. */
   existingBodies(): string[];
   dismissedKeys(): string[];
@@ -83,13 +88,17 @@ export function createMiner(deps: MinerDeps) {
     return cached;
   }
 
-  /** Kick a mine unless one is already running. Never throws, never awaits. */
-  function start(): Promise<void> {
+  /**
+   * Kick a mine unless one is already running. Never throws, never awaits.
+   * `refresh` passes through to `loadHistory` so a rescan the user asked for
+   * reads every source again instead of reusing cached history.
+   */
+  function start(refresh = false): Promise<void> {
     if (mining) return mining;
     if (deps.isDisposed() || !deps.isEnabled()) return Promise.resolve();
     const run = (async () => {
       const startedAt = now();
-      const history = await deps.loadHistory();
+      const history = await deps.loadHistory({ refresh });
       if (deps.isDisposed()) return;
       const result = await suggestSnippets({
         history,
@@ -153,7 +162,7 @@ export function createMiner(deps: MinerDeps) {
     const cache = enabled ? await readCache() : null;
     const stale =
       cache === null || now() - cache.computedAt >= SUGGESTION_TTL_MS;
-    if (enabled && (refresh || stale)) void start();
+    if (enabled && (refresh || stale)) void start(refresh);
     return {
       suggestions: filterSuggestions(cache?.suggestions ?? [], {
         existingBodies: deps.existingBodies(),
@@ -191,6 +200,53 @@ export function createMiner(deps: MinerDeps) {
     start,
     /** The in-flight mine, for callers that want to wait briefly on it. */
     inFlight: () => mining,
+  };
+}
+
+/** A thread as the history scan lists it. */
+export interface HistoryThread {
+  id: string;
+  /** Set once the thread is archived; null or missing while it is live. */
+  archivedAt?: number | null;
+}
+
+/**
+ * Prompt history already read from archived threads. An archived thread takes
+ * no new prompts, so its history only needs one read; without this cache every
+ * scan repeated hundreds of SDK round-trips for history that cannot change.
+ *
+ * An entry is keyed by the thread and its `archivedAt`: a thread unarchived
+ * and archived again has a new timestamp and is read again. Only successful
+ * reads are stored, and threads that fall out of the scan are dropped, so the
+ * cache never holds more than one scan's worth of threads.
+ */
+export function createArchivedHistoryCache() {
+  const entries = new Map<string, { archivedAt: number; prompts: HistoryPrompt[] }>();
+
+  return {
+    /** The cached history for an archived thread, or null to read it. */
+    get(thread: HistoryThread): HistoryPrompt[] | null {
+      const entry = entries.get(thread.id);
+      if (!entry || thread.archivedAt == null || entry.archivedAt !== thread.archivedAt)
+        return null;
+      return entry.prompts;
+    },
+    /** Remember a successful read. Live threads are never stored. */
+    set(thread: HistoryThread, prompts: HistoryPrompt[]): void {
+      if (thread.archivedAt == null) {
+        entries.delete(thread.id);
+        return;
+      }
+      entries.set(thread.id, { archivedAt: thread.archivedAt, prompts });
+    },
+    /** Drop every thread that is not in this scan. */
+    retain(threadIds: Iterable<string>): void {
+      const keep = new Set(threadIds);
+      for (const id of entries.keys()) if (!keep.has(id)) entries.delete(id);
+    },
+    clear(): void {
+      entries.clear();
+    },
   };
 }
 
