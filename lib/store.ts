@@ -554,7 +554,7 @@ export function createStore(db: Db, now: () => number = Date.now) {
     ).run(keep);
   }
 
-  /** Queued, scheduled, and due — for the scheduled-send timer. */
+  /** Queued, scheduled, and due: for the scheduled-send timer. */
   function listDue(nowMs: number): Prompt[] {
     const rows = db
       .prepare(

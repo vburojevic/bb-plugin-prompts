@@ -426,6 +426,35 @@ describe("scheduled sends", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(harness.sends).toHaveLength(1);
   });
+
+  it("shortens a max-capped timer after a forward clock jump when a queue write re-arms it", async () => {
+    const start = Date.parse("2026-11-28T10:00:00Z");
+    vi.setSystemTime(start);
+    const harness = await setup();
+    await harness.callRpc("addPrompt", {
+      text: "after sleep",
+      scope: "thread",
+      threadId: "t1",
+      projectId: "prj_1",
+      autoSend: false,
+      sendAt: start + 120 * 60_000,
+    });
+    // Simulate 115 minutes of laptop sleep: wall clock jumps forward while the 1h timer has not fired.
+    vi.setSystemTime(start + 115 * 60_000);
+    // An unrelated queue write calls armScheduledTimer(), which must shorten the timer to 5 minutes.
+    await harness.callRpc("addPrompt", {
+      text: "unrelated note",
+      scope: "global",
+      threadId: null,
+      projectId: null,
+      autoSend: false,
+    });
+    await vi.advanceTimersByTimeAsync(4 * 60_000 + 59_000);
+    expect(harness.sends).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(harness.sends).toEqual([{ threadId: "t1", text: "after sleep" }]);
+    harness.dispose();
+  });
 });
 
 describe("queueing for a time", () => {

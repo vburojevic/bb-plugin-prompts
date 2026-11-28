@@ -50,7 +50,7 @@ export const CLI_QUOTA_MAX_MS = 24 * 60 * 60_000;
 const RESET_BUFFER_MS = 60_000;
 
 const QUOTA_ERROR =
-  /(?:you['’]ve hit your (?:week(?:ly)?|daily|usage|session|5-hour)?(?:\s+limit)?|rate[\s-]?limit|usage[\s-]?limit|limit reached|quota\b|too many requests|credit balance|out of (?:extra )?usage)/i;
+  /(?:you['’]ve hit your (?:(?:week(?:ly)?|daily|usage|session|5-hour)\s+)?limit|rate[\s-]?limit|usage[\s-]?limit|(?:rate|usage|quota|weekly|daily|session|5-hour)\s+limit reached|quota\b|too many requests|credit balance|out of (?:extra )?usage)/i;
 
 const MONTHS: Readonly<Record<string, number>> = {
   jan: 0,
@@ -66,6 +66,69 @@ const MONTHS: Readonly<Record<string, number>> = {
   nov: 10,
   dec: 11,
 };
+
+const TZ_ABBREVIATIONS: Readonly<Record<string, string>> = {
+  UTC: "UTC",
+  GMT: "UTC",
+  PT: "America/Los_Angeles",
+  PST: "Etc/GMT+8",
+  PDT: "Etc/GMT+7",
+  MT: "America/Denver",
+  MST: "Etc/GMT+7",
+  MDT: "Etc/GMT+6",
+  CT: "America/Chicago",
+  CST: "Etc/GMT+6",
+  CDT: "Etc/GMT+5",
+  ET: "America/New_York",
+  EST: "Etc/GMT+5",
+  EDT: "Etc/GMT+4",
+  CET: "Etc/GMT-1",
+  CEST: "Etc/GMT-2",
+  BST: "Etc/GMT-1",
+  WET: "UTC",
+  WEST: "Etc/GMT-1",
+};
+
+function normalizeTimeZone(raw?: string): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  return TZ_ABBREVIATIONS[trimmed.toUpperCase()] ?? trimmed;
+}
+
+function isValidCalendarDate(year: number, monthIndex: number, day: number): boolean {
+  if (monthIndex < 0 || monthIndex > 11 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, monthIndex, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === monthIndex &&
+    check.getUTCDate() === day
+  );
+}
+
+function parseRelativeMs(message: string): number | null {
+  const start = /(?:resets?|try again|retry)\s+in\s+/i.exec(message);
+  if (!start) return null;
+  let rest = message.slice(start.index + start[0].length);
+  let totalMs = 0;
+  let matched = false;
+  const partRe = /^(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|min|m)\b/i;
+  const sepRe = /^(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)/i;
+  for (let i = 0; i < 3; i += 1) {
+    const part = partRe.exec(rest);
+    if (!part) break;
+    const value = Number(part[1]);
+    const unit = part[2]!.toLowerCase();
+    if (unit.startsWith("d")) totalMs += value * 24 * 60 * 60_000;
+    else if (unit.startsWith("h")) totalMs += value * 60 * 60_000;
+    else totalMs += value * 60_000;
+    matched = true;
+    rest = rest.slice(part[0].length);
+    const sep = sepRe.exec(rest);
+    if (!sep) break;
+    rest = rest.slice(sep[0].length);
+  }
+  return matched && totalMs > 0 ? totalMs : null;
+}
 
 /** Whether a CLI failure looks like a quota, rate-limit, or weekly-cap refusal. */
 export function isQuotaError(message: string): boolean {
@@ -157,34 +220,33 @@ export function parseResetDelayMs(message: string, nowMs: number): number | null
     if (Number.isFinite(target) && target > nowMs) return target - nowMs + RESET_BUFFER_MS;
   }
 
-  const relMatch =
-    /(?:resets?|try again|retry)\s+in\s+(?:(\d+)\s*d(?:ays?)?)?\s*(?:(\d+)\s*h(?:ours?|rs?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?|s)?)?)?/i.exec(
-      message,
-    );
-  if (relMatch && (relMatch[1] || relMatch[2] || relMatch[3])) {
-    const days = Number(relMatch[1] ?? 0);
-    const hours = Number(relMatch[2] ?? 0);
-    const minutes = Number(relMatch[3] ?? 0);
-    const total = ((days * 24 + hours) * 60 + minutes) * 60_000;
-    if (total > 0) return total + RESET_BUFFER_MS;
-  }
+  const relativeMs = parseRelativeMs(message);
+  if (relativeMs !== null) return relativeMs + RESET_BUFFER_MS;
 
   const dateMatch =
-    /resets?\s+(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:,?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?(?:\s*\(([^)]+)\))?/i.exec(
+    /resets?\s+(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b(?:,?\s+(\d{4})\b)?(?:(?:,?\s+at\s+|\s*,?\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b|(?:,?\s+at\s+|\s*,?\s+)(\d{1,2}):(\d{2})\b)?(?:\s*\(([^)]+)\))?/i.exec(
       message,
     );
   if (dateMatch) {
     const month = MONTHS[dateMatch[1]!.toLowerCase()];
     const day = Number(dateMatch[2]);
-    const hour = dateMatch[3] ? parseClockHour(dateMatch[3], dateMatch[5]) : 0;
-    const minute = dateMatch[4] ? Number(dateMatch[4]) : 0;
-    const tz = dateMatch[6]?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-    if (month !== undefined && day >= 1 && day <= 31 && hour !== null && minute >= 0 && minute <= 59) {
+    const explicitYear = dateMatch[3] ? Number(dateMatch[3]) : null;
+    const hour = dateMatch[4]
+      ? parseClockHour(dateMatch[4], dateMatch[6])
+      : dateMatch[7]
+        ? parseClockHour(dateMatch[7])
+        : 0;
+    const minute = dateMatch[5] ? Number(dateMatch[5]) : dateMatch[8] ? Number(dateMatch[8]) : 0;
+    const tz = normalizeTimeZone(dateMatch[9]);
+    if (month !== undefined && hour !== null && minute >= 0 && minute <= 59) {
       const current = zonedDateParts(nowMs, tz);
       if (current) {
-        let target = zonedTimeToUtcMs(current.year, month, day, hour, minute, tz);
-        if (target !== null && target <= nowMs) {
-          target = zonedTimeToUtcMs(current.year + 1, month, day, hour, minute, tz);
+        const year = explicitYear ?? current.year;
+        if (!isValidCalendarDate(year, month, day)) return null;
+        let target = zonedTimeToUtcMs(year, month, day, hour, minute, tz);
+        if (explicitYear === null && target !== null && target <= nowMs) {
+          if (!isValidCalendarDate(year + 1, month, day)) return null;
+          target = zonedTimeToUtcMs(year + 1, month, day, hour, minute, tz);
         }
         if (target !== null && target > nowMs) return target - nowMs + RESET_BUFFER_MS;
       }
@@ -192,11 +254,11 @@ export function parseResetDelayMs(message: string, nowMs: number): number | null
   }
 
   const timeMatch =
-    /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?/i.exec(message);
+    /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([^)]+)\))?/i.exec(message);
   if (timeMatch) {
     const hour = parseClockHour(timeMatch[1]!, timeMatch[3]);
     const minute = timeMatch[2] ? Number(timeMatch[2]) : 0;
-    const tz = timeMatch[4]?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    const tz = normalizeTimeZone(timeMatch[4]);
     if (hour !== null && minute >= 0 && minute <= 59) {
       const current = zonedDateParts(nowMs, tz);
       if (current) {
@@ -308,18 +370,19 @@ export function createModelRunner(deps: RunnerDeps) {
         states.delete(request.providerId);
         return text;
       }
-      const detail = `${result.stderr} ${result.stdout}`.replace(/\s+/g, " ").trim().slice(0, 200);
-      throw new Error(detail || `exited with ${result.code}`);
+      const combined = `${result.stdout} ${result.stderr}`.replace(/\s+/g, " ").trim();
+      throw new Error(combined || `exited with ${result.code}`);
     } catch (error) {
       if (signal.aborted) throw error;
       const nowMs = now();
-      const reason = error instanceof Error ? error.message : String(error);
+      const fullReason = error instanceof Error ? error.message : String(error);
+      const loggedReason = fullReason.slice(0, 200);
       const prev = states.get(request.providerId);
-      const quota = isQuotaError(reason);
+      const quota = isQuotaError(fullReason);
       const quotaFailures = quota ? (prev?.quotaFailures ?? 0) + 1 : 0;
       let waitMs: number = CLI_RETRY_MS;
       if (quota) {
-        const parsedMs = parseResetDelayMs(reason, nowMs);
+        const parsedMs = parseResetDelayMs(fullReason, nowMs);
         const stepMs =
           CLI_QUOTA_BACKOFF_MS[Math.min(quotaFailures, CLI_QUOTA_BACKOFF_MS.length) - 1]!;
         waitMs =
@@ -335,7 +398,7 @@ export function createModelRunner(deps: RunnerDeps) {
       });
       const message =
         `quick replies: the ${request.providerId} CLI did not answer, using a hidden bb thread ` +
-        `for the next ${formatCooldown(waitMs)} (${reason})`;
+        `for the next ${formatCooldown(waitMs)} (${loggedReason})`;
       if (alreadyWarned) deps.log.debug?.(message);
       else deps.log.warn(message);
       return null;

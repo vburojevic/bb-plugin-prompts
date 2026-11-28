@@ -195,32 +195,23 @@ export default function plugin(bb: BbPluginApi) {
 
   let disposed = false;
   let scheduledTimer: ReturnType<typeof setTimeout> | null = null;
-  let scheduledTargetAt: number | null = null;
   let flushingScheduled = false;
 
   function clearScheduledTimer(): void {
     if (scheduledTimer !== null) {
       clearTimeout(scheduledTimer);
       scheduledTimer = null;
-      scheduledTargetAt = null;
     }
   }
 
   function armScheduledTimer(): void {
-    if (disposed) return;
+    if (disposed || flushingScheduled) return;
     const nextAt = store.nextScheduledAt();
-    if (nextAt === null) {
-      clearScheduledTimer();
-      return;
-    }
-    const nowMs = Date.now();
-    const delay = Math.max(0, Math.min(nextAt - nowMs, MAX_SCHEDULE_DELAY_MS));
-    if (scheduledTimer !== null && scheduledTargetAt === nextAt && delay > 0) return;
     clearScheduledTimer();
-    scheduledTargetAt = nextAt;
+    if (nextAt === null) return;
+    const delay = Math.max(0, Math.min(nextAt - Date.now(), MAX_SCHEDULE_DELAY_MS));
     scheduledTimer = setTimeout(() => {
       scheduledTimer = null;
-      scheduledTargetAt = null;
       void flushScheduled();
     }, delay);
     scheduledTimer.unref?.();

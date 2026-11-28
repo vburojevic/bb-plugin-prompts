@@ -207,16 +207,74 @@ describe("createModelRunner", () => {
     expect(debugs).toHaveLength(0);
   });
 
-  it("detects quota errors and parses reset delays safely", () => {
-    expect(isQuotaError("You've hit your week")).toBe(true);
+  it("parses reset time from untruncated stdout even when stderr has a long warning prefix", async () => {
+    const start = Date.parse("2026-11-28T10:00:00Z");
+    const longStderrWarning =
+      "Warning: Claude Code sign-in session metadata could not be refreshed from the local cache directory; continuing with existing credentials for this non-interactive shell invocation.";
+    expect(longStderrWarning.length).toBeGreaterThanOrEqual(179);
+    const { run, lines, warns, advance } = setup(
+      () => ({
+        stderr: longStderrWarning,
+        stdout: "You've hit your weekly limit · resets Nov 28 at 5pm (UTC)",
+        code: 1,
+      }),
+      start,
+    );
+
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(1);
+    expect(warns).toHaveLength(1);
+    // Exact 7h 1m reset delay (10:00 UTC -> 17:01 UTC), not the 2h fallback.
+    advance(6 * 60 * 60_000 + 59 * 60_000);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(1);
+
+    advance(3 * 60_000);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(2);
+  });
+
+  it("detects real quota errors without matching non-quota limit failures", () => {
+    expect(isQuotaError("You've hit your weekly limit")).toBe(true);
+    expect(isQuotaError("You've hit your limit")).toBe(true);
+    expect(isQuotaError("You've hit your 5-hour limit")).toBe(true);
     expect(isQuotaError("Rate limit exceeded")).toBe(true);
     expect(isQuotaError("usage limit reached")).toBe(true);
-    expect(isQuotaError("Failed to authenticate")).toBe(false);
+    expect(isQuotaError("weekly limit reached")).toBe(true);
+    expect(isQuotaError("quota exceeded")).toBe(true);
 
+    expect(isQuotaError("You've hit your max turns")).toBe(false);
+    expect(isQuotaError("You've hit your context window")).toBe(false);
+    expect(isQuotaError("context limit reached")).toBe(false);
+    expect(isQuotaError("token limit reached")).toBe(false);
+    expect(isQuotaError("Failed to authenticate")).toBe(false);
+  });
+
+  it("parses reset delays safely across years, relative durations, invalid dates, and TZ abbreviations", () => {
     const now = Date.parse("2026-11-28T10:00:00Z");
     expect(parseResetDelayMs("resets in 4h 30m", now)).toBe((4 * 60 + 31) * 60_000);
+    expect(parseResetDelayMs("resets in 1 hour and 30 minutes", now)).toBe(91 * 60_000);
+    expect(parseResetDelayMs("resets in 1h, 30m", now)).toBe(91 * 60_000);
+    expect(parseResetDelayMs("resets in 2 months", now)).toBeNull();
+
     expect(parseResetDelayMs("resets at 2026-11-28T16:00:00Z", now)).toBe((6 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28, 2026 at 3pm (UTC)", now)).toBe((5 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28, 2025 at 3pm (UTC)", now)).toBeNull();
     expect(parseResetDelayMs("resets 2pm (UTC)", now)).toBe((4 * 60 + 1) * 60_000);
     expect(parseResetDelayMs("resets Dec 5 at 2pm (UTC)", now)).toBeGreaterThan(CLI_QUOTA_MAX_MS);
+
+    // Invalid calendar dates must not silently roll over into the next month.
+    expect(parseResetDelayMs("resets Feb 30 at 2pm (UTC)", now)).toBeNull();
+    expect(parseResetDelayMs("resets Apr 31 at 2pm (UTC)", now)).toBeNull();
+    expect(parseResetDelayMs("resets Feb 29, 2026 at 2pm (UTC)", now)).toBeNull();
+
+    // Common US and EU timezone abbreviations resolve cleanly.
+    // 3pm PDT = 22:00 UTC (12h after 10:00 UTC); 3pm CEST = 13:00 UTC (3h after 10:00 UTC).
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (PDT)", now)).toBe((12 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (EDT)", now)).toBe((9 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (CEST)", now)).toBe((3 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (BST)", now)).toBe((4 * 60 + 1) * 60_000);
+    // Standard time in late November: PT is PST (UTC-8 -> 3pm PT = 23:00 UTC, 13h).
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (PT)", now)).toBe((13 * 60 + 1) * 60_000);
   });
 });
