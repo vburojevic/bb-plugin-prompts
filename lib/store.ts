@@ -568,16 +568,27 @@ export function createStore(db: Db, now: () => number = Date.now) {
     ).run(keep);
   }
 
-  /** Queued, scheduled, and due — for the cron sweep. */
+  /** Queued, scheduled, and due: for the scheduled-send timer. */
   function listDue(nowMs: number): Prompt[] {
     const rows = db
       .prepare(
         `SELECT * FROM prompts
-         WHERE status = 'queued' AND send_at IS NOT NULL AND send_at <= ?
+         WHERE status = 'queued' AND send_at IS NOT NULL AND thread_id IS NOT NULL AND send_at <= ?
          ORDER BY send_at ASC`,
       )
       .all(nowMs) as PromptRow[];
     return rows.map(rowToPrompt);
+  }
+
+  /** Earliest `send_at` among queued scheduled prompts, or null when idle. */
+  function nextScheduledAt(): number | null {
+    const row = db
+      .prepare(
+        `SELECT MIN(send_at) AS next_at FROM prompts
+         WHERE status = 'queued' AND send_at IS NOT NULL AND thread_id IS NOT NULL`,
+      )
+      .get() as { next_at: number | null } | undefined;
+    return row?.next_at ?? null;
   }
 
   function nextArmed(threadId: string): Prompt | null {
@@ -947,6 +958,7 @@ export function createStore(db: Db, now: () => number = Date.now) {
     reorderPrompts,
     pruneUsed,
     listDue,
+    nextScheduledAt,
     nextArmed,
     countQueued,
     countQueuedByProject,

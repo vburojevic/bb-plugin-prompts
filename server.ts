@@ -87,6 +87,8 @@ const OVERVIEW_PROJECT_LIMIT = 20;
 /** Threads offered by "send to thread", and how many are scanned to find them. */
 const TARGET_LIMIT = 15;
 const TARGET_SCAN = 60;
+/** Upper cap on a single scheduled-send timeout so clock changes and sleep stay accurate. */
+const MAX_SCHEDULE_DELAY_MS = 60 * 60_000;
 /** Threads whose due scheduled prompts are sent at once. */
 const SCHEDULED_SEND_CONCURRENCY = 4;
 /** The longest auto-send idle delay, in seconds. */
@@ -279,12 +281,37 @@ export default function plugin(bb: BbPluginApi) {
   settings.onChange((next) => applySettings(next));
 
   let disposed = false;
+  let scheduledTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushingScheduled = false;
+
+  function clearScheduledTimer(): void {
+    if (scheduledTimer !== null) {
+      clearTimeout(scheduledTimer);
+      scheduledTimer = null;
+    }
+  }
+
+  function armScheduledTimer(): void {
+    if (disposed || flushingScheduled) return;
+    const nextAt = store.nextScheduledAt();
+    clearScheduledTimer();
+    if (nextAt === null) return;
+    const delay = Math.max(0, Math.min(nextAt - Date.now(), MAX_SCHEDULE_DELAY_MS));
+    scheduledTimer = setTimeout(() => {
+      scheduledTimer = null;
+      void flushScheduled();
+    }, delay);
+    scheduledTimer.unref?.();
+  }
 
   function notify(signal: Signal): void {
     try {
       bb.realtime.publish(REALTIME_CHANNEL, signal);
     } catch {
       // Best-effort; the UI refetches when reopened.
+    }
+    if (!disposed && (signal.topic === "queue" || signal.topic === "native")) {
+      armScheduledTimer();
     }
   }
 
@@ -1140,32 +1167,45 @@ export default function plugin(bb: BbPluginApi) {
     clearTimeout(warmTimer);
     runModel.dispose();
     ai.dispose();
+    clearScheduledTimer();
     helpers.dispose();
     for (const timer of idleTimers.values()) clearTimeout(timer);
     idleTimers.clear();
     threadEpoch.clear();
   });
 
-  // ---- Scheduled sends: fire due prompts regardless of idle state ----
+  // ---- Scheduled sends: wake on demand for the earliest pending send_at ----
   //
   // One thread's due prompts go out in order, one at a time; different threads
   // send side by side, so one slow thread cannot hold up the rest.
-  bb.background.schedule("scheduled-send", "* * * * *", async () => {
-    const byThread = new Map<string, Prompt[]>();
-    for (const prompt of store.listDue(Date.now())) {
-      if (prompt.threadId === null) continue;
-      const queue = byThread.get(prompt.threadId) ?? [];
-      queue.push(prompt);
-      byThread.set(prompt.threadId, queue);
-    }
-    await mapLimit([...byThread], SCHEDULED_SEND_CONCURRENCY, async ([threadId, prompts]) => {
-      for (const prompt of prompts) {
-        await operations.sendPrompt(prompt, threadId, "scheduled").catch((error) => {
-          bb.log.error(`scheduled send failed for prompt ${prompt.id}: ${errorText(error)}`);
-        });
+  async function flushScheduled(): Promise<void> {
+    if (disposed || flushingScheduled) return;
+    flushingScheduled = true;
+    try {
+      const byThread = new Map<string, Prompt[]>();
+      for (const prompt of store.listDue(Date.now())) {
+        if (prompt.threadId === null) continue;
+        const queue = byThread.get(prompt.threadId) ?? [];
+        queue.push(prompt);
+        byThread.set(prompt.threadId, queue);
       }
-    });
-  });
+      await mapLimit([...byThread], SCHEDULED_SEND_CONCURRENCY, async ([threadId, prompts]) => {
+        for (const prompt of prompts) {
+          if (disposed) return;
+          await operations.sendPrompt(prompt, threadId, "scheduled").catch((error) => {
+            if (!disposed)
+              bb.log.error(`scheduled send failed for prompt ${prompt.id}: ${errorText(error)}`);
+          });
+        }
+      });
+    } catch (error) {
+      if (!disposed) bb.log.error(`scheduled send failed: ${errorText(error)}`);
+    } finally {
+      flushingScheduled = false;
+      armScheduledTimer();
+    }
+  }
+  armScheduledTimer();
 
   // ---- Agent awareness ----
   bb.agents.contributeInstructions(({ threadId, projectId }) => {

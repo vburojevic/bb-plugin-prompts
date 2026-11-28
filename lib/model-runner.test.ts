@@ -6,6 +6,8 @@ import {
   cliDetail,
   cliEnv,
   cliInvocation,
+  CLI_QUOTA_BACKOFF_MS,
+  CLI_QUOTA_MAX_MS,
   CLI_RETRY_MS,
   createCliLocator,
   createHiddenRunner,
@@ -13,9 +15,11 @@ import {
   AGY_STALE_MS,
   AGY_TITLE_PREFIX,
   HELPER_STALE_MS,
+  isQuotaError,
   staleAgyConversations,
   orphanHelpers,
   parseLoginPath,
+  parseResetDelayMs,
   PATH_MARKER,
   readCliAnswer,
   TRANSIENT_RETRY_MS,
@@ -45,11 +49,15 @@ interface Call {
   env: Record<string, string | undefined>;
 }
 
-function setup(exec: (call: Call) => ExecResult | Promise<ExecResult>, options: { installed?: string[] } = {}) {
-  let clock = 0;
+function setup(
+  exec: (call: Call) => ExecResult | Promise<ExecResult>,
+  options: { installed?: string[]; startClock?: number } = {},
+) {
+  let clock = options.startClock ?? 0;
   const calls: Call[] = [];
   const hidden: ModelRequest[] = [];
   const warnings: string[] = [];
+  const debugs: string[] = [];
   const files = new Map<string, string>();
   const installed = options.installed ?? ["claude", "codex", "agy"];
   const runner = createModelRunner({
@@ -77,12 +85,16 @@ function setup(exec: (call: Call) => ExecResult | Promise<ExecResult>, options: 
     workdir: "/tmp/demo/empty",
     tmpdir: "/tmp/demo",
     env: { PATH: "/usr/bin", ANTHROPIC_BASE_URL: "http://proxy", CLAUDE_CODE_SESSION_ID: "x", HOME: "/home/demo" },
-    log: { info: () => {}, warn: (message) => warnings.push(message) },
+    log: {
+      debug: (message) => debugs.push(message),
+      info: () => {},
+      warn: (message) => warnings.push(message),
+    },
     now: () => clock,
   });
   const modelCalls = () => calls.filter((call) => !call.args.includes("conversations"));
   const run = runner.run;
-  return { run, runner, calls, modelCalls, hidden, warnings, files, advance: (ms: number) => (clock += ms) };
+  return { run, runner, calls, modelCalls, hidden, warnings, debugs, files, advance: (ms: number) => (clock += ms) };
 }
 
 const signal = () => new AbortController().signal;
@@ -357,13 +369,190 @@ describe("createModelRunner", () => {
     expect(hidden).toHaveLength(3);
   });
 
-  it("skips a CLI out of quota for 30 minutes", async () => {
+  it("skips a CLI out of quota with steep backoff (2 h -> 6 h -> 12 h) and downgrades repeat logs to debug", async () => {
     const stdout = JSON.stringify({ type: "result", is_error: true, result: "You've hit your weekly limit" });
-    const { run, modelCalls, warnings } = setup(() => ({ stdout, stderr: "", code: 1 }));
-    await run(request("claude-code"), signal());
-    await run(request("claude-code"), signal());
+    const { run, modelCalls, warnings, debugs, advance } = setup(() => ({ stdout, stderr: "", code: 1 }));
+    // First failure: warns once and skips for 2 hours.
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
     expect(modelCalls()).toHaveLength(1);
+    expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("is out of quota");
+    expect(warnings[0]).toContain("2 hours");
+    expect(debugs).toHaveLength(0);
+
+    // Still skipped at 30 minutes and at 1h 59m.
+    advance(CLI_RETRY_MS + 1);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(1);
+
+    advance(CLI_QUOTA_BACKOFF_MS[0] - CLI_RETRY_MS);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(2);
+    expect(warnings).toHaveLength(1);
+    expect(debugs).toHaveLength(1);
+
+    // Second failure skips for 6 hours.
+    advance(CLI_QUOTA_BACKOFF_MS[0] + 1);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(2);
+
+    advance(CLI_QUOTA_BACKOFF_MS[1] - CLI_QUOTA_BACKOFF_MS[0]);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(3);
+    expect(warnings).toHaveLength(1);
+    expect(debugs).toHaveLength(2);
+
+    // Third failure skips for 12 hours.
+    advance(CLI_QUOTA_BACKOFF_MS[1] + 1);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(3);
+
+    advance(CLI_QUOTA_BACKOFF_MS[2] - CLI_QUOTA_BACKOFF_MS[1]);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(4);
+    expect(warnings).toHaveLength(1);
+    expect(debugs).toHaveLength(3);
+  });
+
+  it("honors a parsed reset time (capped at 24 h) and resets warning state after CLI recovers", async () => {
+    const start = Date.parse("2026-11-28T10:00:00Z");
+    let fail = true;
+    const { run, modelCalls, warnings, debugs, advance } = setup(
+      () =>
+        fail
+          ? {
+              stdout: JSON.stringify({
+                type: "result",
+                is_error: true,
+                result: "You've hit your weekly limit · resets Nov 28 at 3pm (UTC)",
+              }),
+              stderr: "",
+              code: 1,
+            }
+          : ok(JSON.stringify({ type: "result", is_error: false, structured_output: REPLIES })),
+      { startClock: start },
+    );
+
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(1);
+    expect(warnings).toHaveLength(1);
+
+    // 4 hours later (2pm UTC): still before 3pm UTC reset.
+    advance(4 * 60 * 60_000);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(1);
+
+    // Past 3:01pm UTC: retries and recovers, resetting failure/warning state.
+    fail = false;
+    advance(62 * 60_000);
+    expect(await run(request("claude-code", "claude-haiku-5-5"), signal())).toBe(JSON.stringify(REPLIES));
+    expect(modelCalls()).toHaveLength(2);
+
+    // A later failure warns freshly once again.
+    fail = true;
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(warnings).toHaveLength(2);
+    expect(debugs).toHaveLength(0);
+  });
+
+  it("parses reset time past the 300-char log truncation boundary", async () => {
+    const start = Date.parse("2026-11-28T10:00:00Z");
+    const longEnvelopeError =
+      `You've hit your weekly limit (${"x".repeat(280)}) · resets Nov 28 at 5pm (UTC)`;
+    expect(longEnvelopeError.length).toBeGreaterThan(320);
+    const { run, modelCalls, warnings, advance } = setup(
+      () => ({
+        stdout: JSON.stringify({ type: "result", is_error: true, result: longEnvelopeError }),
+        stderr: "Warning: this sign-in ends soon.",
+        code: 1,
+      }),
+      { startClock: start },
+    );
+
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(1);
+    expect(warnings).toHaveLength(1);
+    // Exact 7h 1m reset delay (10:00 UTC -> 17:01 UTC), not the 2h fallback or a truncated date.
+    advance(6 * 60 * 60_000 + 59 * 60_000);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(1);
+
+    advance(3 * 60_000);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(modelCalls()).toHaveLength(2);
+  });
+
+  it("does not misclassify a transient envelope whose metadata numbers contain 429 or 401", async () => {
+    let fail = true;
+    const { run, modelCalls } = setup(() =>
+      fail
+        ? {
+            stdout: JSON.stringify({
+              type: "result",
+              is_error: true,
+              duration_ms: 429,
+              duration_api_ms: 401,
+              result: "temporary upstream hiccup",
+            }),
+            stderr: "",
+            code: 1,
+          }
+        : ok(JSON.stringify({ type: "result", is_error: false, structured_output: REPLIES })),
+    );
+
+    expect(await run(request("claude-code", "claude-haiku-5-5"), signal())).toBe("from a hidden thread");
+    fail = false;
+    // A single transient error must not lock the CLI out on the next turn.
+    expect(await run(request("claude-code", "claude-haiku-5-5"), signal())).toBe(JSON.stringify(REPLIES));
+    expect(modelCalls()).toHaveLength(2);
+  });
+
+  it("detects real quota errors without matching non-quota limit failures", () => {
+    expect(isQuotaError("You've hit your weekly limit")).toBe(true);
+    expect(isQuotaError("You've hit your limit")).toBe(true);
+    expect(isQuotaError("You've hit your 5-hour limit")).toBe(true);
+    expect(isQuotaError("Rate limit exceeded")).toBe(true);
+    expect(isQuotaError("usage limit reached")).toBe(true);
+    expect(isQuotaError("weekly limit reached")).toBe(true);
+    expect(isQuotaError("quota exceeded")).toBe(true);
+
+    expect(isQuotaError("You've hit your max turns")).toBe(false);
+    expect(isQuotaError("You've hit your context window")).toBe(false);
+    expect(isQuotaError("context limit reached")).toBe(false);
+    expect(isQuotaError("token limit reached")).toBe(false);
+    expect(isQuotaError("Failed to authenticate")).toBe(false);
+  });
+
+  it("parses reset delays safely across years, relative durations, invalid dates, and TZ abbreviations", () => {
+    const now = Date.parse("2026-11-28T10:00:00Z");
+    expect(parseResetDelayMs("resets in 4h 30m", now)).toBe((4 * 60 + 31) * 60_000);
+    expect(parseResetDelayMs("resets in 1 hour and 30 minutes", now)).toBe(91 * 60_000);
+    expect(parseResetDelayMs("resets in 1h, 30m", now)).toBe(91 * 60_000);
+    expect(parseResetDelayMs("resets in 2 months", now)).toBeNull();
+
+    expect(parseResetDelayMs("resets at 2026-11-28T16:00:00Z", now)).toBe((6 * 60 + 1) * 60_000);
+    // Skips a leading past log timestamp to find the future reset timestamp.
+    expect(
+      parseResetDelayMs("2026-11-28T10:00:00Z ERROR: usage limit reached, resets at 2026-11-28T16:00:00Z", now),
+    ).toBe((6 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28, 2026 at 3pm (UTC)", now)).toBe((5 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28, 2025 at 3pm (UTC)", now)).toBeNull();
+    expect(parseResetDelayMs("resets 2pm (UTC)", now)).toBe((4 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Dec 5 at 2pm (UTC)", now)).toBeGreaterThan(CLI_QUOTA_MAX_MS);
+
+    // Invalid calendar dates must not silently roll over into the next month.
+    expect(parseResetDelayMs("resets Feb 30 at 2pm (UTC)", now)).toBeNull();
+    expect(parseResetDelayMs("resets Apr 31 at 2pm (UTC)", now)).toBeNull();
+    expect(parseResetDelayMs("resets Feb 29, 2026 at 2pm (UTC)", now)).toBeNull();
+
+    // Common US and EU timezone abbreviations resolve cleanly.
+    // 3pm PDT = 22:00 UTC (12h after 10:00 UTC); 3pm CEST = 13:00 UTC (3h after 10:00 UTC).
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (PDT)", now)).toBe((12 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (EDT)", now)).toBe((9 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (CEST)", now)).toBe((3 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (BST)", now)).toBe((4 * 60 + 1) * 60_000);
+    // Standard time in late November: PT is PST (UTC-8 -> 3pm PT = 23:00 UTC, 13h).
+    expect(parseResetDelayMs("resets Nov 28 at 3pm (PT)", now)).toBe((13 * 60 + 1) * 60_000);
   });
 
   it("does not black out a CLI that only printed the sign-in warning", async () => {

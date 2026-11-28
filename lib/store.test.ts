@@ -147,18 +147,31 @@ describe("queue", () => {
     expect(store.nextArmed("t1")?.text).toBe("a");
   });
 
-  it("lists due scheduled prompts", () => {
+  it("lists due scheduled prompts and finds the earliest next scheduled time", () => {
     const nowRef = { value: 1_000 };
     const { store } = makeStore(nowRef);
-    store.addPrompt({
+    expect(store.nextScheduledAt()).toBeNull();
+    const later = store.addPrompt({
       text: "later",
+      scope: "thread",
+      threadId: "t1",
+      autoSend: false,
+      sendAt: 9_000,
+    });
+    const sooner = store.addPrompt({
+      text: "sooner",
       scope: "thread",
       threadId: "t1",
       autoSend: false,
       sendAt: 5_000,
     });
+    expect(store.nextScheduledAt()).toBe(5_000);
     expect(store.listDue(4_999)).toHaveLength(0);
     expect(store.listDue(5_000)).toHaveLength(1);
+    store.claimPrompt(sooner.id, "scheduled");
+    expect(store.nextScheduledAt()).toBe(9_000);
+    store.deletePrompt(later.id);
+    expect(store.nextScheduledAt()).toBeNull();
   });
 
   it("prunes used prompts beyond the keep limit", () => {
