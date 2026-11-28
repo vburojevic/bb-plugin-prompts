@@ -51,6 +51,10 @@ function setup(overrides: Partial<AiServiceDeps> = {}) {
     kvSet: async (key, value) => {
       kv.set(key, value);
     },
+    kvDelete: async (key) => {
+      kv.delete(key);
+    },
+    kvList: async (prefix) => [...kv.keys()].filter((key) => key.startsWith(prefix)),
     publish: (threadId) => published.push(threadId),
     log: { info: () => {}, warn: () => {} },
     isDisposed: () => false,
@@ -185,5 +189,95 @@ describe("createAiReplies", () => {
     const read = await service.read("thr_demo", { outcome: "finished", refresh: false });
     expect(read.turnKey).toBe("msg_2");
     expect(read.replies[0]?.label).toBe("Open the PR");
+  });
+
+  it("reads the thread, the habits and the catalog at the same time", async () => {
+    const started: string[] = [];
+    const gates: Record<string, () => void> = {};
+    const gate = (name: string) =>
+      new Promise<void>((resolve) => {
+        started.push(name);
+        gates[name] = resolve;
+      });
+    const { service, requests } = setup({
+      thread: async (id) => {
+        await gate("thread");
+        return { id, providerId: "claude-code", projectId: "proj_demo", environmentId: null, title: null };
+      },
+      habits: async () => {
+        await gate("habits");
+        return [];
+      },
+      catalog: async () => {
+        await gate("catalog");
+        return [{ model: "claude-haiku-5-5", reasoningLevels: ["low", "medium"] }];
+      },
+    });
+    await service.read("thr_demo", { outcome: "finished", refresh: false });
+    await flush();
+    // Habits are in flight while the thread still loads.
+    expect(started).toEqual(["thread", "habits"]);
+    gates.thread!();
+    await flush();
+    // The catalog starts once the provider is known, while habits still wait.
+    expect(started).toEqual(["thread", "habits", "catalog"]);
+    expect(requests).toHaveLength(0);
+    gates.catalog!();
+    gates.habits!();
+    await flush();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ model: "claude-haiku-5-5", reasoningLevel: "medium" });
+  });
+
+  it("forgets a thread's replies in memory and in kv", async () => {
+    const { service, kv, requests } = setup();
+    await service.read("thr_demo", { outcome: "finished", refresh: false });
+    await flush();
+    expect(kv.has("quick-replies:v1:thr_demo")).toBe(true);
+    await service.forget("thr_demo");
+    expect(kv.has("quick-replies:v1:thr_demo")).toBe(false);
+    // Nothing cached: the next read asks again.
+    await service.read("thr_demo", { outcome: "finished", refresh: false });
+    await flush();
+    expect(requests).toHaveLength(2);
+  });
+
+  it("forgetting a thread mid-generation stops it and saves nothing", async () => {
+    const { service, kv, setAnswer, published } = setup();
+    let release: (value: string) => void = () => {};
+    setAnswer(() => new Promise((resolve) => (release = resolve)));
+    await service.read("thr_demo", { outcome: "finished", refresh: false });
+    await service.forget("thr_demo");
+    release(ANSWER);
+    await flush();
+    expect(kv.size).toBe(0);
+    expect(published).toEqual([]);
+  });
+
+  it("sweeps saved replies of threads that are gone, and keeps the rest", async () => {
+    const { service, kv } = setup();
+    for (const id of ["thr_open", "thr_archived", "thr_deleted"])
+      kv.set(`quick-replies:v1:${id}`, { turnKey: "msg_1", replies: [], model: null });
+    kv.set("other-key", 1);
+    const asked: string[][] = [];
+    const dropped = await service.sweep(async (ids) => {
+      asked.push(ids);
+      return new Set(["thr_open"]);
+    });
+    expect(dropped).toBe(2);
+    expect(asked).toEqual([["thr_open", "thr_archived", "thr_deleted"]]);
+    expect([...kv.keys()].sort()).toEqual(["other-key", "quick-replies:v1:thr_open"]);
+  });
+
+  it("keeps everything when it cannot tell which threads are open", async () => {
+    const { service, kv } = setup();
+    kv.set("quick-replies:v1:thr_a", { turnKey: "msg_1", replies: [] });
+    expect(await service.sweep(async () => null)).toBe(0);
+    expect(
+      await service.sweep(async () => {
+        throw new Error("bb is down");
+      }),
+    ).toBe(0);
+    expect(kv.size).toBe(1);
   });
 });
