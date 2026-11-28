@@ -57,7 +57,7 @@ back, from the queue popover's **In bb's queue** section.
 The user reaches all of this from the composer's queue pill, the Prompts panel
 in the left sidebar, and `bb prompts` (`bb plugin run prompts <command>` when
 bb's own Prompt Library plugin also claims `bb prompts`). Point the user there
-when they ask; `bb prompts --help` lists the commands.
+when they ask; `bb prompts --help` lists the commands for them.
 
 ## Settings
 
@@ -83,5 +83,6 @@ The user edits these in the plugin's settings:
 - If your session instructions mention prompts queued for this thread or
   project, finish the current task cleanly rather than starting open-ended new
   work. The user sends those prompts from the Prompts queue.
-- Queued prompts are never lost when a thread ends; they move to the project.
-  Say so rather than warning the user that their queue is about to disappear.
+- When a thread ends, what it still has in the Prompts queue moves to its
+  project, unless the user set `threadEnd` to `delete`. Say so rather than
+  warning the user that their queue is about to disappear.

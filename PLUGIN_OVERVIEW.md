@@ -13,7 +13,7 @@ when the agent is ready.
   one never uses it up. Prompts also reads bb's own prompt history and offers
   to turn the prompts you keep retyping into snippets.
 - **Quick replies**: after each turn, a row of chips above the composer
-  suggests what to send next, one tap or one key away.
+  suggests what to send next.
 
 ## How it works
 
