@@ -278,6 +278,7 @@ export function createFakeHost(options: FakeHostOptions = {}) {
     async runSchedule(name: string) {
       await schedules.get(name)?.();
     },
+    scheduleNames: () => [...schedules.keys()],
     async runCli(argv: string[], ctx: { threadId?: string; projectId?: string } = {}) {
       if (!cli) throw new Error("no cli registered");
       return cli.run(argv, ctx);

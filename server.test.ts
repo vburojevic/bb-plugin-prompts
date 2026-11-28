@@ -342,7 +342,18 @@ describe("thread lifecycle", () => {
 });
 
 describe("scheduled sends", () => {
-  it("fires due prompts from the cron sweep", async () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("does not register a 1-minute cron and stays idle when nothing is scheduled", async () => {
+    const harness = await setup();
+    expect(harness.scheduleNames()).not.toContain("scheduled-send");
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    expect(harness.sends).toHaveLength(0);
+    harness.dispose();
+  });
+
+  it("fires due prompts on demand when their scheduled time arrives", async () => {
     const harness = await setup();
     await harness.callRpc("addPrompt", {
       text: "at nine",
@@ -352,11 +363,12 @@ describe("scheduled sends", () => {
       autoSend: false,
       sendAt: Date.now() - 1_000,
     });
-    await harness.runSchedule("scheduled-send");
+    await vi.advanceTimersByTimeAsync(0);
     expect(harness.sends).toEqual([{ threadId: "t1", text: "at nine" }]);
+    harness.dispose();
   });
 
-  it("leaves prompts whose time has not come", async () => {
+  it("leaves prompts whose time has not come, then fires across long delays", async () => {
     const harness = await setup();
     await harness.callRpc("addPrompt", {
       text: "later",
@@ -364,14 +376,62 @@ describe("scheduled sends", () => {
       threadId: "t1",
       projectId: "prj_1",
       autoSend: false,
-      sendAt: Date.now() + 3_600_000,
+      sendAt: Date.now() + 3 * 3_600_000,
     });
-    await harness.runSchedule("scheduled-send");
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000);
     expect(harness.sends).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(harness.sends).toEqual([{ threadId: "t1", text: "later" }]);
+    harness.dispose();
+  });
+
+  it("re-arms on earlier insert/update and cancels on delete or dispose", async () => {
+    const harness = await setup();
+    const { prompt: later } = await harness.callRpc<{ prompt: { id: string } }>("addPrompt", {
+      text: "later",
+      scope: "thread",
+      threadId: "t1",
+      projectId: "prj_1",
+      autoSend: false,
+      sendAt: Date.now() + 60_000,
+    });
+    // Move it earlier via updatePrompt.
+    await harness.callRpc("updatePrompt", { id: later.id, sendAt: Date.now() + 5_000 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(harness.sends).toEqual([{ threadId: "t1", text: "later" }]);
+
+    // Deleted scheduled prompt never fires.
+    const { prompt: deleted } = await harness.callRpc<{ prompt: { id: string } }>("addPrompt", {
+      text: "cancel me",
+      scope: "thread",
+      threadId: "t1",
+      projectId: "prj_1",
+      autoSend: false,
+      sendAt: Date.now() + 5_000,
+    });
+    await harness.callRpc("deletePrompt", { id: deleted.id });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(harness.sends).toHaveLength(1);
+
+    // Disposed plugin clears its pending scheduled timer.
+    await harness.callRpc("addPrompt", {
+      text: "after dispose",
+      scope: "thread",
+      threadId: "t1",
+      projectId: "prj_1",
+      autoSend: false,
+      sendAt: Date.now() + 5_000,
+    });
+    harness.dispose();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(harness.sends).toHaveLength(1);
   });
 });
 
 describe("queueing for a time", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
   it("queues a prompt that sends later, without sending it now", async () => {
     const harness = await setup();
     const sendAt = Date.now() + 3_600_000;
@@ -389,8 +449,9 @@ describe("queueing for a time", () => {
     expect(prompt.status).toBe("queued");
     expect(harness.sends).toHaveLength(0);
     // Not due yet.
-    await harness.runSchedule("scheduled-send");
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(harness.sends).toHaveLength(0);
+    harness.dispose();
   });
 
   it("queues a snippet into another thread at a chosen time", async () => {
@@ -404,10 +465,11 @@ describe("queueing for a time", () => {
       autoSend: false,
       sendAt,
     });
-    await harness.runSchedule("scheduled-send");
+    await vi.advanceTimersByTimeAsync(0);
     expect(harness.sends).toEqual([
       { threadId: "t2", text: "run the release checklist" },
     ]);
+    harness.dispose();
   });
 
   it("refuses to schedule a queue with no thread to send to", async () => {

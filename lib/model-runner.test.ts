@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { ModelRequest } from "./ai-service";
-import { cliCommand, cliEnv, createModelRunner, CLI_RETRY_MS, type ExecResult } from "./model-runner";
+import {
+  cliCommand,
+  cliEnv,
+  createModelRunner,
+  CLI_QUOTA_BACKOFF_MS,
+  CLI_QUOTA_MAX_MS,
+  CLI_RETRY_MS,
+  isQuotaError,
+  parseResetDelayMs,
+  type ExecResult,
+} from "./model-runner";
 
 const request = (providerId: string, model: string | null = "small-1"): ModelRequest => ({
   providerId,
@@ -10,10 +20,12 @@ const request = (providerId: string, model: string | null = "small-1"): ModelReq
   thread: { id: "thr_demo", providerId, projectId: "proj_demo", environmentId: "env_demo", title: null },
 });
 
-function setup(exec: (line: string) => ExecResult) {
-  let clock = 0;
+function setup(exec: (line: string) => ExecResult, startClock = 0) {
+  let clock = startClock;
   const lines: string[] = [];
   const hidden: ModelRequest[] = [];
+  const warns: string[] = [];
+  const debugs: string[] = [];
   const files = new Map<string, string>();
   const run = createModelRunner({
     exec: async (line, options) => {
@@ -34,10 +46,14 @@ function setup(exec: (line: string) => ExecResult) {
     },
     tmpdir: "/tmp/demo",
     env: { PATH: "/usr/bin", ANTHROPIC_BASE_URL: "http://proxy", CLAUDE_CODE_SESSION_ID: "x", HOME: "/home/demo" },
-    log: { info: () => {}, warn: () => {} },
+    log: {
+      debug: (message) => debugs.push(message),
+      info: () => {},
+      warn: (message) => warns.push(message),
+    },
     now: () => clock,
   });
-  return { run, lines, hidden, advance: (ms: number) => (clock += ms) };
+  return { run, lines, hidden, warns, debugs, advance: (ms: number) => (clock += ms) };
 }
 
 const signal = () => new AbortController().signal;
@@ -108,5 +124,99 @@ describe("createModelRunner", () => {
     expect(await run(request("acme"), signal())).toBe("from a hidden thread");
     expect(lines).toHaveLength(0);
     expect(hidden).toHaveLength(1);
+  });
+
+  it("backs off quota and weekly-cap errors steeply (2 h -> 6 h -> 12 h) and downgrades repeat logs to debug", async () => {
+    const { run, lines, warns, debugs, advance } = setup(() => ({
+      stdout: "You've hit your weekly limit",
+      stderr: "",
+      code: 1,
+    }));
+
+    // First failure: warns once and skips for 2 hours.
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(1);
+    expect(warns).toHaveLength(1);
+    expect(debugs).toHaveLength(0);
+
+    // Still skipped at 30 minutes and at 1h 59m.
+    advance(CLI_RETRY_MS + 1);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(1);
+
+    advance(CLI_QUOTA_BACKOFF_MS[0] - CLI_RETRY_MS);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(2);
+    // Repeat failure logs at debug, not warn.
+    expect(warns).toHaveLength(1);
+    expect(debugs).toHaveLength(1);
+
+    // Second failure skips for 6 hours.
+    advance(CLI_QUOTA_BACKOFF_MS[0] + 1);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(2);
+
+    advance(CLI_QUOTA_BACKOFF_MS[1] - CLI_QUOTA_BACKOFF_MS[0]);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(3);
+    expect(warns).toHaveLength(1);
+    expect(debugs).toHaveLength(2);
+
+    // Third failure skips for 12 hours.
+    advance(CLI_QUOTA_BACKOFF_MS[1] + 1);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(3);
+
+    advance(CLI_QUOTA_BACKOFF_MS[2] - CLI_QUOTA_BACKOFF_MS[1]);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(4);
+    expect(warns).toHaveLength(1);
+    expect(debugs).toHaveLength(3);
+  });
+
+  it("honors a parsed reset time (capped at 24 h) and resets warning state after CLI recovers", async () => {
+    const start = Date.parse("2026-11-28T10:00:00Z");
+    let fail = true;
+    const { run, lines, warns, debugs, advance } = setup(
+      () =>
+        fail
+          ? { stdout: "You've hit your weekly limit · resets Nov 28 at 3pm (UTC)", stderr: "", code: 1 }
+          : { stdout: '{"replies":[]}', stderr: "", code: 0 },
+      start,
+    );
+
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(1);
+    expect(warns).toHaveLength(1);
+
+    // 4 hours later (2pm UTC): still before 3pm UTC reset.
+    advance(4 * 60 * 60_000);
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(lines).toHaveLength(1);
+
+    // Past 3:01pm UTC: retries and recovers, resetting failure/warning state.
+    fail = false;
+    advance(62 * 60_000);
+    expect(await run(request("claude-code", "claude-haiku-5-5"), signal())).toBe('{"replies":[]}');
+    expect(lines).toHaveLength(2);
+
+    // A later failure warns freshly once again.
+    fail = true;
+    await run(request("claude-code", "claude-haiku-5-5"), signal());
+    expect(warns).toHaveLength(2);
+    expect(debugs).toHaveLength(0);
+  });
+
+  it("detects quota errors and parses reset delays safely", () => {
+    expect(isQuotaError("You've hit your week")).toBe(true);
+    expect(isQuotaError("Rate limit exceeded")).toBe(true);
+    expect(isQuotaError("usage limit reached")).toBe(true);
+    expect(isQuotaError("Failed to authenticate")).toBe(false);
+
+    const now = Date.parse("2026-11-28T10:00:00Z");
+    expect(parseResetDelayMs("resets in 4h 30m", now)).toBe((4 * 60 + 31) * 60_000);
+    expect(parseResetDelayMs("resets at 2026-11-28T16:00:00Z", now)).toBe((6 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets 2pm (UTC)", now)).toBe((4 * 60 + 1) * 60_000);
+    expect(parseResetDelayMs("resets Dec 5 at 2pm (UTC)", now)).toBeGreaterThan(CLI_QUOTA_MAX_MS);
   });
 });

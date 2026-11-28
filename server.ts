@@ -68,6 +68,8 @@ const OVERVIEW_PROJECT_LIMIT = 20;
 /** Threads offered by "send to thread", and how many are scanned to find them. */
 const TARGET_LIMIT = 15;
 const TARGET_SCAN = 60;
+/** Upper cap on a single scheduled-send timeout so clock changes and sleep stay accurate. */
+const MAX_SCHEDULE_DELAY_MS = 60 * 60_000;
 
 export default function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
@@ -192,12 +194,46 @@ export default function plugin(bb: BbPluginApi) {
   settings.onChange((next) => applySettings(next));
 
   let disposed = false;
+  let scheduledTimer: ReturnType<typeof setTimeout> | null = null;
+  let scheduledTargetAt: number | null = null;
+  let flushingScheduled = false;
+
+  function clearScheduledTimer(): void {
+    if (scheduledTimer !== null) {
+      clearTimeout(scheduledTimer);
+      scheduledTimer = null;
+      scheduledTargetAt = null;
+    }
+  }
+
+  function armScheduledTimer(): void {
+    if (disposed) return;
+    const nextAt = store.nextScheduledAt();
+    if (nextAt === null) {
+      clearScheduledTimer();
+      return;
+    }
+    const nowMs = Date.now();
+    const delay = Math.max(0, Math.min(nextAt - nowMs, MAX_SCHEDULE_DELAY_MS));
+    if (scheduledTimer !== null && scheduledTargetAt === nextAt && delay > 0) return;
+    clearScheduledTimer();
+    scheduledTargetAt = nextAt;
+    scheduledTimer = setTimeout(() => {
+      scheduledTimer = null;
+      scheduledTargetAt = null;
+      void flushScheduled();
+    }, delay);
+    scheduledTimer.unref?.();
+  }
 
   function notify(signal: Signal): void {
     try {
       bb.realtime.publish(REALTIME_CHANNEL, signal);
     } catch {
       // Best-effort; the UI refetches when reopened.
+    }
+    if (!disposed && (signal.topic === "queue" || signal.topic === "native")) {
+      armScheduledTimer();
     }
   }
 
@@ -978,19 +1014,31 @@ export default function plugin(bb: BbPluginApi) {
     // from logging or publishing through an API that is already gone.
     disposed = true;
     ai.dispose();
+    clearScheduledTimer();
     for (const waiter of childWaiters.values()) waiter.done(new Error("aborted"));
     for (const timer of idleTimers.values()) clearTimeout(timer);
     idleTimers.clear();
     threadEpoch.clear();
   });
 
-  // ---- Scheduled sends: fire due prompts regardless of idle state ----
-  bb.background.schedule("scheduled-send", "* * * * *", async () => {
-    for (const prompt of store.listDue(Date.now())) {
-      if (prompt.threadId === null) continue;
-      await operations.sendPrompt(prompt, prompt.threadId, "scheduled");
+  // ---- Scheduled sends: wake on demand for the earliest pending send_at ----
+  async function flushScheduled(): Promise<void> {
+    if (disposed || flushingScheduled) return;
+    flushingScheduled = true;
+    try {
+      for (const prompt of store.listDue(Date.now())) {
+        if (disposed) return;
+        if (prompt.threadId === null) continue;
+        await operations.sendPrompt(prompt, prompt.threadId, "scheduled");
+      }
+    } catch (error) {
+      if (!disposed) bb.log.error(`scheduled send failed: ${errorText(error)}`);
+    } finally {
+      flushingScheduled = false;
+      armScheduledTimer();
     }
-  });
+  }
+  armScheduledTimer();
 
   // ---- Agent awareness ----
   bb.agents.contributeInstructions(({ threadId, projectId }) => {

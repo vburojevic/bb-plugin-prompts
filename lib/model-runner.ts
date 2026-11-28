@@ -31,12 +31,195 @@ export interface RunnerDeps {
   removeFile(path: string): Promise<void>;
   tmpdir: string;
   env: Record<string, string | undefined>;
-  log: { info(message: string): void; warn(message: string): void };
+  log: { debug?(message: string): void; info(message: string): void; warn(message: string): void };
   now?: () => number;
 }
 
 /** A CLI that failed is skipped this long before it is tried again. */
 export const CLI_RETRY_MS = 30 * 60_000;
+/** Quota / weekly-cap failures back off steeply (2 h -> 6 h -> 12 h) instead
+ *  of hammering a capped personal CLI every 30 minutes. */
+export const CLI_QUOTA_BACKOFF_MS = [
+  2 * 60 * 60_000,
+  6 * 60 * 60_000,
+  12 * 60 * 60_000,
+] as const;
+/** Upper cap on a parsed reset delay so a re-login or plan change still recovers. */
+export const CLI_QUOTA_MAX_MS = 24 * 60 * 60_000;
+
+const RESET_BUFFER_MS = 60_000;
+
+const QUOTA_ERROR =
+  /(?:you['’]ve hit your (?:week(?:ly)?|daily|usage|session|5-hour)?(?:\s+limit)?|rate[\s-]?limit|usage[\s-]?limit|limit reached|quota\b|too many requests|credit balance|out of (?:extra )?usage)/i;
+
+const MONTHS: Readonly<Record<string, number>> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+};
+
+/** Whether a CLI failure looks like a quota, rate-limit, or weekly-cap refusal. */
+export function isQuotaError(message: string): boolean {
+  return QUOTA_ERROR.test(message);
+}
+
+function zonedDateParts(ms: number, timeZone: string): { year: number; month: number; day: number } | null {
+  try {
+    const parts = Object.fromEntries(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      })
+        .formatToParts(new Date(ms))
+        .map((part) => [part.type, part.value]),
+    );
+    return {
+      year: Number(parts.year),
+      month: Number(parts.month) - 1,
+      day: Number(parts.day),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function zonedTimeToUtcMs(
+  year: number,
+  monthIndex: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): number | null {
+  try {
+    const guess = Date.UTC(year, monthIndex, day, hour, minute, 0, 0);
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const offsetAt = (ms: number) => {
+      const parts = Object.fromEntries(fmt.formatToParts(new Date(ms)).map((part) => [part.type, part.value]));
+      const asUtc = Date.UTC(
+        Number(parts.year),
+        Number(parts.month) - 1,
+        Number(parts.day),
+        Number(parts.hour) % 24,
+        Number(parts.minute),
+        Number(parts.second),
+      );
+      return asUtc - ms;
+    };
+    const first = guess - offsetAt(guess);
+    return guess - offsetAt(first);
+  } catch {
+    return null;
+  }
+}
+
+function parseClockHour(hourRaw: string, meridiem?: string): number | null {
+  const parsed = Number(hourRaw);
+  if (!Number.isInteger(parsed)) return null;
+  if (!meridiem) return parsed >= 0 && parsed <= 23 ? parsed : null;
+  if (parsed < 1 || parsed > 12) return null;
+  const lower = meridiem.toLowerCase();
+  if (lower === "am") return parsed === 12 ? 0 : parsed;
+  return parsed === 12 ? 12 : parsed + 12;
+}
+
+/**
+ * Extract a future reset delay in ms from a quota error message when one is
+ * stated (ISO timestamp, relative duration, or "resets [Mon DD] [at] H[:MM]am/pm (TZ)").
+ * Returns null when nothing reliable can be parsed.
+ */
+export function parseResetDelayMs(message: string, nowMs: number): number | null {
+  const isoMatch = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/.exec(
+    message,
+  );
+  if (isoMatch) {
+    const target = Date.parse(isoMatch[1]!);
+    if (Number.isFinite(target) && target > nowMs) return target - nowMs + RESET_BUFFER_MS;
+  }
+
+  const relMatch =
+    /(?:resets?|try again|retry)\s+in\s+(?:(\d+)\s*d(?:ays?)?)?\s*(?:(\d+)\s*h(?:ours?|rs?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?|s)?)?)?/i.exec(
+      message,
+    );
+  if (relMatch && (relMatch[1] || relMatch[2] || relMatch[3])) {
+    const days = Number(relMatch[1] ?? 0);
+    const hours = Number(relMatch[2] ?? 0);
+    const minutes = Number(relMatch[3] ?? 0);
+    const total = ((days * 24 + hours) * 60 + minutes) * 60_000;
+    if (total > 0) return total + RESET_BUFFER_MS;
+  }
+
+  const dateMatch =
+    /resets?\s+(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:,?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)?(?:\s*\(([^)]+)\))?/i.exec(
+      message,
+    );
+  if (dateMatch) {
+    const month = MONTHS[dateMatch[1]!.toLowerCase()];
+    const day = Number(dateMatch[2]);
+    const hour = dateMatch[3] ? parseClockHour(dateMatch[3], dateMatch[5]) : 0;
+    const minute = dateMatch[4] ? Number(dateMatch[4]) : 0;
+    const tz = dateMatch[6]?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    if (month !== undefined && day >= 1 && day <= 31 && hour !== null && minute >= 0 && minute <= 59) {
+      const current = zonedDateParts(nowMs, tz);
+      if (current) {
+        let target = zonedTimeToUtcMs(current.year, month, day, hour, minute, tz);
+        if (target !== null && target <= nowMs) {
+          target = zonedTimeToUtcMs(current.year + 1, month, day, hour, minute, tz);
+        }
+        if (target !== null && target > nowMs) return target - nowMs + RESET_BUFFER_MS;
+      }
+    }
+  }
+
+  const timeMatch =
+    /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?/i.exec(message);
+  if (timeMatch) {
+    const hour = parseClockHour(timeMatch[1]!, timeMatch[3]);
+    const minute = timeMatch[2] ? Number(timeMatch[2]) : 0;
+    const tz = timeMatch[4]?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    if (hour !== null && minute >= 0 && minute <= 59) {
+      const current = zonedDateParts(nowMs, tz);
+      if (current) {
+        let target = zonedTimeToUtcMs(current.year, current.month, current.day, hour, minute, tz);
+        if (target !== null && target <= nowMs) {
+          target = zonedTimeToUtcMs(current.year, current.month, current.day + 1, hour, minute, tz);
+        }
+        if (target !== null && target > nowMs) return target - nowMs + RESET_BUFFER_MS;
+      }
+    }
+  }
+
+  return null;
+}
+
+function formatCooldown(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes >= 60 && minutes % 60 === 0) {
+    const hours = minutes / 60;
+    return `${hours} ${hours === 1 ? "hour" : "hours"}`;
+  }
+  return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+}
 
 const SAFE_ARG = /^[\w.:/@-]+$/;
 
@@ -91,13 +274,20 @@ export function cliCommand(
   return null;
 }
 
+interface ProviderState {
+  skipUntil: number;
+  quotaFailures: number;
+  warned: boolean;
+}
+
 export function createModelRunner(deps: RunnerDeps) {
   const now = deps.now ?? Date.now;
-  const skipUntil = new Map<string, number>();
+  const states = new Map<string, ProviderState>();
   let counter = 0;
 
   async function viaCli(request: ModelRequest, signal: AbortSignal): Promise<string | null> {
-    if ((skipUntil.get(request.providerId) ?? 0) > now()) return null;
+    const existing = states.get(request.providerId);
+    if (existing && existing.skipUntil > now()) return null;
     counter += 1;
     const outputFile = `${deps.tmpdir}/bb-quick-replies-${process.pid}-${counter}.txt`;
     const command = cliCommand(request.providerId, request.model, request.reasoningLevel, outputFile);
@@ -114,16 +304,40 @@ export function createModelRunner(deps: RunnerDeps) {
         request.providerId === "codex"
           ? await deps.readFile(outputFile).catch(() => "")
           : result.stdout;
-      if (result.code === 0 && text.trim()) return text;
+      if (result.code === 0 && text.trim()) {
+        states.delete(request.providerId);
+        return text;
+      }
       const detail = `${result.stderr} ${result.stdout}`.replace(/\s+/g, " ").trim().slice(0, 200);
       throw new Error(detail || `exited with ${result.code}`);
     } catch (error) {
       if (signal.aborted) throw error;
-      skipUntil.set(request.providerId, now() + CLI_RETRY_MS);
-      deps.log.warn(
+      const nowMs = now();
+      const reason = error instanceof Error ? error.message : String(error);
+      const prev = states.get(request.providerId);
+      const quota = isQuotaError(reason);
+      const quotaFailures = quota ? (prev?.quotaFailures ?? 0) + 1 : 0;
+      let waitMs: number = CLI_RETRY_MS;
+      if (quota) {
+        const parsedMs = parseResetDelayMs(reason, nowMs);
+        const stepMs =
+          CLI_QUOTA_BACKOFF_MS[Math.min(quotaFailures, CLI_QUOTA_BACKOFF_MS.length) - 1]!;
+        waitMs =
+          parsedMs !== null
+            ? Math.min(CLI_QUOTA_MAX_MS, Math.max(CLI_RETRY_MS, parsedMs))
+            : stepMs;
+      }
+      const alreadyWarned = prev?.warned === true;
+      states.set(request.providerId, {
+        skipUntil: nowMs + waitMs,
+        quotaFailures,
+        warned: true,
+      });
+      const message =
         `quick replies: the ${request.providerId} CLI did not answer, using a hidden bb thread ` +
-          `for the next ${CLI_RETRY_MS / 60_000} minutes (${error instanceof Error ? error.message : String(error)})`,
-      );
+        `for the next ${formatCooldown(waitMs)} (${reason})`;
+      if (alreadyWarned) deps.log.debug?.(message);
+      else deps.log.warn(message);
       return null;
     } finally {
       if (request.providerId === "codex") void deps.removeFile(outputFile).catch(() => {});
