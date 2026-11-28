@@ -4,7 +4,12 @@ import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import { hasTokens } from "../lib/template";
 import type { rpcContract } from "../lib/contract";
-import { createPromptActions, createReorder } from "./actions";
+import {
+  createPromptActions,
+  createReorder,
+  deleteSnippetWithUndo,
+  run,
+} from "./actions";
 import { queueTargets, targetInput, type QueueTarget } from "./queue-target";
 import {
   FillInDialog,
@@ -27,6 +32,8 @@ import {
   type SuggestionDto,
 } from "./shared";
 import { Badge } from "@/components/ui/badge";
+import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
+import { usePointerCoarse } from "@/components/ui/hooks/use-pointer-coarse";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
@@ -231,9 +238,14 @@ function SuggestionsSection({
             dismissedCount: current.dismissedCount + 1,
           },
     );
-    void rpc
-      .call("dismissSuggestion", { key: suggestion.key, body: suggestion.body })
-      .then(onChanged);
+    void run(
+      () => rpc.call("dismissSuggestion", { key: suggestion.key, body: suggestion.body }),
+      "Could not dismiss the suggestion",
+    ).then((result) => {
+      // Failed: read the list again, which brings the suggestion back.
+      if (result === undefined) load(false, true);
+      else onChanged();
+    });
   }
 
   // Switched off in settings, or nothing to offer and nothing turned down:
@@ -384,7 +396,7 @@ function SuggestionsSection({
                         <Button
                           size="icon"
                           variant="ghost"
-                          className="size-7 opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100"
+                          className="size-7 opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100 max-md:opacity-100"
                           onClick={() => dismiss(suggestion)}
                           aria-label={`Dismiss “${suggestion.title}”`}
                         >
@@ -431,7 +443,11 @@ function SuggestionsSection({
             type="button"
             className="pt-1 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
             onClick={() =>
-              void rpc.call("restoreSuggestions", null).then(() => {
+              void run(
+                () => rpc.call("restoreSuggestions", null),
+                "Could not bring the dismissed suggestions back",
+              ).then((result) => {
+                if (result === undefined) return;
                 load(false);
                 onChanged();
               })
@@ -466,6 +482,10 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
   const [scheduling, setScheduling] = useState<PromptDto | null>(null);
   const [snippetDraft, setSnippetDraft] = useState<SnippetDraft | null>(null);
   const [fillIn, setFillIn] = useState<FillInRequest | null>(null);
+  // No hover on touch, and a phone-width panel: row actions stay in view.
+  const pointerCoarse = usePointerCoarse();
+  const compactViewport = useIsCompactViewport();
+  const alwaysShowActions = pointerCoarse || compactViewport;
 
   const refresh = useCallback(() => {
     void rpc
@@ -569,16 +589,19 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
       onPush:
         prompt.threadId !== null
           ? (entry: PromptDto) => {
-              void rpc
-                .call("pushToNativeQueue", {
-                  id: entry.id,
-                  threadId: entry.threadId!,
-                })
-                .then(({ pushed, error }) => {
-                  refresh();
-                  if (pushed) toast.success("Moved to bb's queue");
-                  else toast.error(error ?? "Push failed");
-                });
+              void run(
+                () =>
+                  rpc.call("pushToNativeQueue", {
+                    id: entry.id,
+                    threadId: entry.threadId!,
+                  }),
+                "Push failed",
+              ).then((result) => {
+                refresh();
+                if (result === undefined) return;
+                if (result.pushed) toast.success("Moved to bb's queue");
+                else toast.error(result.error ?? "Push failed");
+              });
             }
           : null,
       onEdit: actions.onEdit,
@@ -597,39 +620,54 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
 
   function queueSnippet(snippet: SnippetDto, target: QueueTarget): void {
     const deliver = (filled: string) => {
-      void rpc
-        .call("addPrompt", {
-          text: filled,
-          ...targetInput(target),
-          autoSend: false,
-        })
-        .then(({ prompt, error }) => {
-          if (!prompt) {
-            toast.error(error ?? "Could not queue that snippet");
-            return;
-          }
-          void rpc.call("useSnippet", { id: snippet.id });
-          refresh();
-          toast.success(`“${snippet.title}” queued for ${target.phrase}`);
-        });
+      void run(
+        () =>
+          rpc.call("addPrompt", {
+            text: filled,
+            ...targetInput(target),
+            autoSend: false,
+          }),
+        "Could not queue that snippet",
+      ).then((result) => {
+        if (result === undefined) return;
+        if (!result.prompt) {
+          toast.error(result.error ?? "Could not queue that snippet");
+          return;
+        }
+        // Use count bookkeeping: a failure is not worth a toast.
+        void rpc.call("useSnippet", { id: snippet.id }).catch(() => {});
+        refresh();
+        toast.success(`“${snippet.title}” queued for ${target.phrase}`);
+      });
     };
     if (hasTokens(snippet.body))
-      setFillIn({ text: snippet.body, title: snippet.title, complete: deliver });
+      setFillIn({
+        text: snippet.body,
+        title: snippet.title,
+        confirmLabel: "Queue",
+        complete: deliver,
+      });
     else deliver(snippet.body);
   }
 
   async function addGlobalPrompt(): Promise<void> {
     const text = newPrompt.trim();
     if (!text) return;
-    const { prompt, error } = await rpc.call("addPrompt", {
-      text,
-      scope: "global",
-      threadId: null,
-      projectId: null,
-      autoSend: false,
-    });
-    if (!prompt) {
-      toast.error(error ?? "Could not queue that prompt");
+    const result = await run(
+      () =>
+        rpc.call("addPrompt", {
+          text,
+          scope: "global",
+          threadId: null,
+          projectId: null,
+          autoSend: false,
+        }),
+      "Could not queue that prompt",
+    );
+    // A failed call keeps the text, so nothing typed is lost.
+    if (result === undefined) return;
+    if (!result.prompt) {
+      toast.error(result.error ?? "Could not queue that prompt");
       return;
     }
     setNewPrompt("");
@@ -794,6 +832,7 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
                       }
                     }}
                     placeholder="Write a prompt for later — it lands in the global queue…"
+                    aria-label="Write a prompt for the global queue"
                     className="min-h-16 flex-1 resize-none text-sm"
                   />
                   <Button
@@ -876,9 +915,10 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
                                 variant="outline"
                                 className="h-7 px-2 text-xs"
                                 onClick={() =>
-                                  void rpc
-                                    .call("armAll", { threadId: thread.threadId })
-                                    .then(refresh)
+                                  void run(
+                                    () => rpc.call("armAll", { threadId: thread.threadId }),
+                                    "Could not run the queue",
+                                  ).then(refresh)
                                 }
                               >
                                 <Icon name="Play" className="size-3" aria-hidden />
@@ -898,12 +938,16 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
                                 variant="ghost"
                                 className="h-7 px-2 text-xs"
                                 onClick={() =>
-                                  void rpc
-                                    .call("setPaused", {
-                                      threadId: thread.threadId,
-                                      paused: !thread.paused,
-                                    })
-                                    .then(refresh)
+                                  void run(
+                                    () =>
+                                      rpc.call("setPaused", {
+                                        threadId: thread.threadId,
+                                        paused: !thread.paused,
+                                      }),
+                                    thread.paused
+                                      ? "Could not resume auto-send"
+                                      : "Could not pause auto-send",
+                                  ).then(refresh)
                                 }
                               >
                                 <Icon
@@ -1038,6 +1082,7 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
                       value={snippetSearch}
                       onChange={(event) => setSnippetSearch(event.target.value)}
                       placeholder="Search snippets by title, body, or keyword…"
+                      aria-label="Search snippets"
                       className="h-9 pl-8"
                     />
                   </div>
@@ -1066,15 +1111,19 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
                           variant="outline"
                           className="h-6 px-2 text-xs"
                           onClick={() =>
-                            void rpc
-                              .call("queueSnippetGroup", {
-                                groupName: groupFilter,
-                                scope: "global",
-                                threadId: null,
-                                projectId: null,
-                              })
-                              .then(({ queued, error }) => {
+                            void run(
+                              () =>
+                                rpc.call("queueSnippetGroup", {
+                                  groupName: groupFilter,
+                                  scope: "global",
+                                  threadId: null,
+                                  projectId: null,
+                                }),
+                              "Could not queue the group",
+                            ).then((result) => {
                                 refresh();
+                                if (result === undefined) return;
+                                const { queued, error } = result;
                                 if (error) toast.error(error);
                                 else
                                   toast.success(
@@ -1119,7 +1168,7 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
                           key={snippet.id}
                           snippet={snippet}
                           variant="roomy"
-                          alwaysShowActions={false}
+                          alwaysShowActions={alwaysShowActions}
                           actions={{
                             onInsert: null,
                             onQueue: (entry, target) => queueSnippet(entry, target),
@@ -1139,9 +1188,7 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
                                 projectId: entry.projectId,
                               }),
                             onDelete: (entry) =>
-                              void rpc
-                                .call("deleteSnippet", { id: entry.id })
-                                .then(refresh),
+                              void deleteSnippetWithUndo(rpc, entry, refresh),
                           }}
                         />
                       ))}

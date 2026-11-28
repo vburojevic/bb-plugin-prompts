@@ -3,7 +3,7 @@
 // The composer popover and the manager used to hold their own near-copies of
 // both, which is how they drifted: an action added to one silently did not
 // exist in the other.
-import { useState } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import { parseTokens } from "../lib/template";
 import {
   formatWhen,
@@ -47,6 +47,91 @@ export interface PromptRowActions {
     threads: { id: string; title: string }[];
     total: number;
   }>;
+}
+
+type TargetThreads = {
+  threads: { id: string; title: string }[];
+  total: number;
+};
+
+/**
+ * The other threads a sub menu offers, read each time the sub menu opens:
+ * hover, keyboard and a tap on the phone drawer all open it, and a thread
+ * started since the last look should be there. The last list stays on screen
+ * while the next read runs, so reopening never flashes "Loading…".
+ */
+function useTargetThreads(load: () => Promise<TargetThreads>) {
+  const [state, setState] = useState<{
+    status: "idle" | "loading" | "ready" | "error";
+    data: TargetThreads | null;
+  }>({ status: "idle", data: null });
+  const generation = useRef(0);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+
+  const reload = useCallback(() => {
+    const mine = ++generation.current;
+    setState((current) => ({ ...current, status: "loading" }));
+    loadRef.current().then(
+      (data) => {
+        if (generation.current === mine) setState({ status: "ready", data });
+      },
+      () => {
+        if (generation.current === mine)
+          setState((current) => ({ ...current, status: "error" }));
+      },
+    );
+  }, []);
+
+  const onOpenChange = useCallback(
+    (open: boolean) => {
+      if (open) reload();
+    },
+    [reload],
+  );
+
+  return { ...state, reload, onOpenChange };
+}
+
+function TargetThreadItems({
+  targets,
+  onPick,
+}: {
+  targets: ReturnType<typeof useTargetThreads>;
+  onPick: (thread: { id: string; title: string }) => void;
+}): ReactNode {
+  const { data, status } = targets;
+  if (data === null) {
+    if (status === "error")
+      return (
+        <DropdownMenuItem
+          onSelect={(event) => {
+            event.preventDefault();
+            targets.reload();
+          }}
+        >
+          <Icon name="RotateCcw" className="size-4" aria-hidden />
+          Could not load threads. Try again
+        </DropdownMenuItem>
+      );
+    return <DropdownMenuItem disabled>Loading…</DropdownMenuItem>;
+  }
+  if (data.threads.length === 0)
+    return <DropdownMenuItem disabled>No other threads</DropdownMenuItem>;
+  return (
+    <>
+      {data.threads.map((thread) => (
+        <DropdownMenuItem key={thread.id} onSelect={() => onPick(thread)}>
+          <span className="max-w-56 truncate">{thread.title}</span>
+        </DropdownMenuItem>
+      ))}
+      {data.total > data.threads.length ? (
+        <DropdownMenuItem disabled>
+          {`… ${data.total - data.threads.length} more not shown`}
+        </DropdownMenuItem>
+      ) : null}
+    </>
+  );
 }
 
 export interface ScopeAvailability {
@@ -116,10 +201,7 @@ export function PromptRow({
   };
   isDragTarget?: boolean;
 }) {
-  const [targets, setTargets] = useState<{
-    threads: { id: string; title: string }[];
-    total: number;
-  } | null>(null);
+  const targets = useTargetThreads(actions.loadTargets);
   const roomy = variant === "roomy";
   const buttonSize = roomy ? "size-7" : "size-6";
   const canArm = prompt.scope === "thread";
@@ -265,41 +347,16 @@ export function PromptRow({
                 {prompt.sendAt === null ? "Schedule…" : "Reschedule…"}
               </DropdownMenuItem>
             ) : null}
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger
-                onPointerEnter={() => {
-                  if (targets === null)
-                    void actions
-                      .loadTargets()
-                      .then(setTargets)
-                      .catch(() => setTargets({ threads: [], total: 0 }));
-                }}
-              >
+            <DropdownMenuSub onOpenChange={targets.onOpenChange}>
+              <DropdownMenuSubTrigger>
                 <Icon name="Sent" className="size-4" aria-hidden />
                 Send to thread
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent className="max-h-64 overflow-y-auto">
-                {targets === null ? (
-                  <DropdownMenuItem disabled>Loading…</DropdownMenuItem>
-                ) : targets.threads.length === 0 ? (
-                  <DropdownMenuItem disabled>No other threads</DropdownMenuItem>
-                ) : (
-                  <>
-                    {targets.threads.map((target) => (
-                      <DropdownMenuItem
-                        key={target.id}
-                        onSelect={() => actions.onSendToThread(prompt, target.id)}
-                      >
-                        <span className="max-w-56 truncate">{target.title}</span>
-                      </DropdownMenuItem>
-                    ))}
-                    {targets.total > targets.threads.length ? (
-                      <DropdownMenuItem disabled>
-                        {`… ${targets.total - targets.threads.length} more not shown`}
-                      </DropdownMenuItem>
-                    ) : null}
-                  </>
-                )}
+                <TargetThreadItems
+                  targets={targets}
+                  onPick={(target) => actions.onSendToThread(prompt, target.id)}
+                />
               </DropdownMenuSubContent>
             </DropdownMenuSub>
             {actions.onPush !== null ? (
@@ -383,7 +440,7 @@ export function UsedPromptRow({
       <Button
         size="sm"
         variant="ghost"
-        className="h-6 shrink-0 px-2 text-xs opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100"
+        className="h-6 shrink-0 px-2 text-xs opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100 max-md:opacity-100"
         onClick={() => onRestore(prompt)}
       >
         <Icon name="ArrowTurnBackward" className="size-3.5" aria-hidden />
@@ -429,10 +486,7 @@ export function SnippetRow({
 }) {
   const roomy = variant === "roomy";
   const tokens = parseTokens(snippet.body);
-  const [otherThreads, setOtherThreads] = useState<{
-    threads: { id: string; title: string }[];
-    total: number;
-  } | null>(null);
+  const otherThreads = useTargetThreads(actions.loadTargets);
   const defaultTarget = actions.targets[0]!;
 
   return (
@@ -570,46 +624,18 @@ export function SnippetRow({
                 Queue for later…
               </DropdownMenuItem>
             ) : null}
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger
-                onPointerEnter={() => {
-                  if (otherThreads === null)
-                    void actions
-                      .loadTargets()
-                      .then(setOtherThreads)
-                      .catch(() => setOtherThreads({ threads: [], total: 0 }));
-                }}
-              >
+            <DropdownMenuSub onOpenChange={otherThreads.onOpenChange}>
+              <DropdownMenuSubTrigger>
                 <Icon name="Sent" className="size-4" aria-hidden />
                 Queue in another thread
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent className="max-h-64 overflow-y-auto">
-                {otherThreads === null ? (
-                  <DropdownMenuItem disabled>Loading…</DropdownMenuItem>
-                ) : otherThreads.threads.length === 0 ? (
-                  <DropdownMenuItem disabled>No other threads</DropdownMenuItem>
-                ) : (
-                  <>
-                    {otherThreads.threads.map((thread) => (
-                      <DropdownMenuItem
-                        key={thread.id}
-                        onSelect={() =>
-                          actions.onQueue(
-                            snippet,
-                            threadTarget(thread.id, thread.title),
-                          )
-                        }
-                      >
-                        <span className="max-w-56 truncate">{thread.title}</span>
-                      </DropdownMenuItem>
-                    ))}
-                    {otherThreads.total > otherThreads.threads.length ? (
-                      <DropdownMenuItem disabled>
-                        {`… ${otherThreads.total - otherThreads.threads.length} more not shown`}
-                      </DropdownMenuItem>
-                    ) : null}
-                  </>
-                )}
+                <TargetThreadItems
+                  targets={otherThreads}
+                  onPick={(thread) =>
+                    actions.onQueue(snippet, threadTarget(thread.id, thread.title))
+                  }
+                />
               </DropdownMenuSubContent>
             </DropdownMenuSub>
             <DropdownMenuSeparator />

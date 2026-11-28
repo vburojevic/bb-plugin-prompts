@@ -147,18 +147,31 @@ function Keycap({ index, className }: { index: number; className?: string }) {
 // ---------------------------------------------------------------------------
 // Data.
 
+/** Thread statuses during which a turn is still under way. */
+const RUNNING_STATUSES = new Set(["active", "starting", "stopping", "pending"]);
+
 /**
  * How the thread's latest turn ended. Read from the event log when the
  * thread's status changes, never polled: bb announces status changes, and the
  * outcome cannot change without one.
+ *
+ * While a turn runs, every streamed message appends events; none of them can
+ * end the turn without a status change, so those appends are not read. The
+ * status change at the end of the turn reads the outcome.
  */
-function useTurnOutcome(threadId: string | null, status: string | null): TurnOutcome {
+function useTurnOutcome(
+  threadId: string | null,
+  status: string | null,
+  running: boolean,
+): TurnOutcome {
   const sdk = useSdk();
   const [outcome, setOutcome] = useState<{ threadId: string | null; value: TurnOutcome }>({
     threadId: null,
     value: "none",
   });
   const generation = useRef(0);
+  const runningRef = useRef(running);
+  runningRef.current = running;
 
   const load = useCallback(() => {
     if (threadId === null) return;
@@ -188,11 +201,11 @@ function useTurnOutcome(threadId: string | null, status: string | null): TurnOut
       event: "thread:changed",
       threadId,
       callback: (event) => {
-        if (
-          !event.changes.includes("status-changed") &&
-          !event.changes.includes("events-appended")
-        )
-          return;
+        const statusChanged = event.changes.includes("status-changed");
+        const appended = event.changes.includes("events-appended");
+        if (!statusChanged && !appended) return;
+        // A running turn appends on every streamed message.
+        if (!statusChanged && runningRef.current) return;
         if (timer !== null) return;
         timer = setTimeout(() => {
           timer = null;
@@ -412,7 +425,11 @@ export function QuickReplies() {
   );
   const fillOnly = values.quickReplyTap === "fill";
 
-  const outcome = useTurnOutcome(enabled ? threadId : null, status);
+  const outcome = useTurnOutcome(
+    enabled ? threadId : null,
+    status,
+    composer.isRunning || (status !== null && RUNNING_STATUSES.has(status)),
+  );
   const state = quickReplyState({
     status,
     isRunning: composer.isRunning,
