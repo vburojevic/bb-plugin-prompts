@@ -67,6 +67,7 @@ export function createFakeHost(options: FakeHostOptions = {}) {
   } | null = null;
   let instructions: ((ctx: { threadId: string; projectId: string }) => string | null) | null =
     null;
+  let agentConfiguration: (() => { tools: unknown[]; skills: string[] }) | null = null;
 
   function assertThread(threadId: string): FakeThread {
     const thread = threads.get(threadId);
@@ -142,7 +143,9 @@ export function createFakeHost(options: FakeHostOptions = {}) {
       ) => {
         instructions = provider;
       },
-      configure: () => {},
+      configure: (provider: () => { tools: unknown[]; skills: string[] }) => {
+        agentConfiguration = provider;
+      },
     },
     ui: {
       registerMentionProvider: (provider: {
@@ -292,6 +295,10 @@ export function createFakeHost(options: FakeHostOptions = {}) {
       const provider = mentionProviders.get(id);
       if (!provider) throw new Error(`No mention provider ${id}`);
       return provider;
+    },
+    /** What bb offers agents from this plugin: the configure() selection, or null when it registered none. */
+    agentSelection() {
+      return agentConfiguration?.() ?? null;
     },
     instructionsFor(ctx: { threadId: string; projectId: string }) {
       return instructions?.(ctx) ?? null;

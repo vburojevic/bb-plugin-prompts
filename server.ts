@@ -45,6 +45,9 @@ import { createStore, MIGRATIONS, type ScopeRef } from "./lib/store";
 import type { HistoryPrompt } from "./lib/suggest";
 import { parseTokens } from "./lib/template";
 
+/** The manifest's skills (bb.skills defaults to skills/), which configure() must name exactly. */
+export const AGENT_SKILLS = ["prompt-queue"];
+
 export { rpcContract } from "./lib/contract";
 
 const REALTIME_CHANNEL = "prompts";
@@ -1010,13 +1013,18 @@ export default function plugin(bb: BbPluginApi) {
       );
     if (project > 0)
       parts.push(
-        `${project} more ${project === 1 ? "prompt is" : "prompts are"} queued for this project — ` +
-          `use prompts_list to read them before proposing what to do next.`,
+        `${project} more ${project === 1 ? "prompt is" : "prompts are"} queued for this project; ` +
+          `the user sends them from the Prompts queue.`,
       );
     return parts.join(" ");
   });
 
+  // The prompts_* tools stay registered but are offered to no agent: the queue and snippets are the person's own,
+  // used from the composer, the panel and `bb prompts`, and agents queue through bb's prompt queue instead. Every
+  // tool offered also costs room in Antigravity, which leaves out the largest tools past about 20,000 bytes.
+  // configure() must still name the manifest's skills, or bb drops them too.
   registerAgentTools(bb, { store, operations, notify });
+  bb.agents.configure(() => ({ tools: [], skills: AGENT_SKILLS }));
 
   // ---- @snippet mentions: reference a saved prompt, resolved at send time ----
   bb.ui.registerMentionProvider({
