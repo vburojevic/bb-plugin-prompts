@@ -396,3 +396,118 @@ describe("remembered fill-in values", () => {
     expect(store.fillValuesFor(["BRANCH"])).toEqual({ BRANCH: "release" });
   });
 });
+
+describe("batched and transactional writes", () => {
+  it("reads many fill-in values in one batch, keeping each caller's spelling", () => {
+    const { store } = makeStore();
+    const values: Record<string, string> = {};
+    for (let index = 0; index < 1_200; index += 1) values[`t${index}`] = `v${index}`;
+    store.rememberFillValues(values);
+    const tokens = [...Object.keys(values), "T7", "missing"];
+    const found = store.fillValuesFor(tokens);
+    expect(Object.keys(found)).toHaveLength(1_201);
+    expect(found.t1199).toBe("v1199");
+    expect(found.T7).toBe("v7");
+    expect(found.missing).toBeUndefined();
+    expect(store.fillValuesFor([])).toEqual({});
+  });
+
+  it("counts a project's queue without loading it", () => {
+    const { store } = makeStore();
+    store.addPrompt({ text: "a", scope: "project", projectId: "prj1" });
+    store.addPrompt({ text: "b", scope: "project", projectId: "prj1" });
+    store.addPrompt({ text: "c", scope: "project", projectId: "prj2" });
+    // A thread prompt carries its project but is not on the project's queue.
+    store.addPrompt({ text: "d", scope: "thread", threadId: "t1", projectId: "prj1" });
+    const used = store.addPrompt({ text: "e", scope: "project", projectId: "prj1" });
+    store.claimPrompt(used.id, "inject");
+    expect(store.countQueuedByProject("prj1")).toBe(2);
+    expect(store.countQueuedByProject("prj2")).toBe(1);
+    expect(store.countQueuedByProject("nope")).toBe(0);
+  });
+
+  it("rolls a transaction back whole when it throws", () => {
+    const { store } = makeStore();
+    expect(() =>
+      store.transaction(() => {
+        store.addPrompt({ text: "a", scope: "global" });
+        store.addPrompt({ text: "b", scope: "thread", threadId: null });
+      }),
+    ).toThrow(/threadId/);
+    expect(store.listQueued({ scope: "global" })).toEqual([]);
+    expect(store.transaction(() => store.addPrompt({ text: "c", scope: "global" })).text).toBe("c");
+  });
+
+  it("keeps group pruning in the same transaction as the snippet write", () => {
+    const { db, store } = makeStore();
+    const snippet = store.addSnippet({ title: "A", body: "x", groupName: "ship" });
+    // A failing prune must undo the delete it follows.
+    db.exec(`CREATE TRIGGER no_prune BEFORE DELETE ON snippet_groups BEGIN SELECT RAISE(ABORT, 'prune refused'); END`);
+    expect(() => store.deleteSnippet(snippet.id)).toThrow(/prune refused/);
+    expect(store.getSnippet(snippet.id)?.groupName).toBe("ship");
+    expect(() => store.updateSnippet({ id: snippet.id, groupName: null })).toThrow(/prune refused/);
+    expect(store.getSnippet(snippet.id)?.groupName).toBe("ship");
+    db.exec(`DROP TRIGGER no_prune`);
+    expect(store.deleteSnippet(snippet.id)).toBe(true);
+    expect(db.prepare(`SELECT COUNT(*) AS n FROM snippet_groups`).get()).toEqual({ n: 0 });
+  });
+});
+
+describe("query plans", () => {
+  function plan(db: Database.Database, sql: string, ...params: unknown[]): string {
+    return (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[])
+      .map((row) => row.detail)
+      .join("\n");
+  }
+
+  it("reads history, the armed head and dismissed replies from an index", () => {
+    const { db, store } = makeStore();
+    for (let index = 0; index < 40; index += 1) {
+      const prompt = store.addPrompt({ text: `p${index}`, scope: "thread", threadId: "t1", projectId: "prj1", autoSend: true });
+      if (index % 2 === 0) store.claimPrompt(prompt.id, "cli");
+    }
+    const plans = {
+      listAllUsed: plan(db, `SELECT * FROM prompts WHERE status = 'used' ORDER BY used_at DESC LIMIT ?`, 30),
+      listRecentlyUsed: plan(
+        db,
+        `SELECT * FROM prompts WHERE status = 'used'
+           AND (thread_id IS ? OR (project_id IS NOT NULL AND project_id IS ?) OR scope = 'global')
+         ORDER BY used_at DESC LIMIT ?`,
+        "t1",
+        "prj1",
+        10,
+      ),
+      nextArmed: plan(
+        db,
+        `SELECT * FROM prompts WHERE thread_id = ? AND scope = 'thread' AND status = 'queued' AND auto_send = 1
+         ORDER BY position ASC, created_at ASC LIMIT 1`,
+        "t1",
+      ),
+      dismissedReplies: plan(
+        db,
+        `SELECT text FROM quick_reply_feedback WHERE project_id = ? AND dismissals > taps
+         ORDER BY updated_at DESC LIMIT ?`,
+        "",
+        20,
+      ),
+    };
+    for (const [name, detail] of Object.entries(plans)) {
+      expect(detail, name).not.toMatch(/SCAN prompts|TEMP B-TREE/);
+      expect(detail, name).toMatch(/USING (COVERING )?INDEX/);
+    }
+  });
+
+  it("upgrades a database that already ran the earlier migrations", () => {
+    const db = new Database(":memory:");
+    const shipped = MIGRATIONS.indexOf(`CREATE INDEX IF NOT EXISTS idx_prompts_used ON prompts (status, used_at)`);
+    expect(shipped).toBeGreaterThan(0);
+    for (const statement of MIGRATIONS.slice(0, shipped)) db.exec(statement);
+    const store = createStore(db as unknown as Db);
+    store.addPrompt({ text: "kept", scope: "thread", threadId: "t1" });
+    for (const statement of MIGRATIONS.slice(shipped)) db.exec(statement);
+    expect(store.listQueued({ scope: "thread", threadId: "t1" }).map((prompt) => prompt.text)).toEqual(["kept"]);
+    const indexes = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'prompts'`).all() as { name: string }[]).map((row) => row.name);
+    expect(indexes).not.toContain("idx_prompts_scope");
+    expect(indexes).toContain("idx_prompts_thread_order");
+  });
+});

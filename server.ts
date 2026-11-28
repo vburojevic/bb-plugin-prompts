@@ -19,6 +19,7 @@ import { execFile } from "node:child_process";
 import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
 import {
   parseModelOverrides,
   rankHabits,
@@ -29,9 +30,13 @@ import { createAiReplies, type ModelRequest, type ThreadMeta } from "./lib/ai-se
 import { rpcContract } from "./lib/contract";
 import { createModelRunner } from "./lib/model-runner";
 import { registerAgentTools } from "./lib/agent-tools";
-import { CLI_COMMANDS, createCliRunner } from "./lib/cli";
+import { createCli } from "./lib/cli";
 import { toHistoryPrompt, type HistoryEntryLike } from "./lib/history";
-import { createMiner } from "./lib/mining";
+import {
+  createArchivedHistoryCache,
+  createMiner,
+  type LoadHistoryOptions,
+} from "./lib/mining";
 import {
   createOperations,
   USED_KEEP,
@@ -41,7 +46,7 @@ import {
 } from "./lib/operations";
 import { errorText } from "./lib/queued-messages";
 import { DEFAULT_AFTER_STOP, DEFAULT_ANY_TIME, labelFor } from "./lib/quick-replies";
-import { createStore, MIGRATIONS, type ScopeRef } from "./lib/store";
+import { createStore, MIGRATIONS, type Prompt, type ScopeRef } from "./lib/store";
 import type { HistoryPrompt } from "./lib/suggest";
 import { parseTokens } from "./lib/template";
 
@@ -68,6 +73,65 @@ const OVERVIEW_PROJECT_LIMIT = 20;
 /** Threads offered by "send to thread", and how many are scanned to find them. */
 const TARGET_LIMIT = 15;
 const TARGET_SCAN = 60;
+/** Threads whose due scheduled prompts are sent at once. */
+const SCHEDULED_SEND_CONCURRENCY = 4;
+/** The longest auto-send idle delay, in seconds. */
+const MAX_IDLE_DELAY_SECONDS = 3_600;
+
+// ---- Settings validation ----
+//
+// Schemas run when a value is saved (the settings page, `bb plugin config`),
+// never on read, so a value stored before they existed still loads; the
+// parsers below stay tolerant of it.
+
+/** Report the first bad line of a one-per-line setting. */
+function linesSchema(check: (line: string) => string | null, maxLines: number) {
+  return z.string().superRefine((value, ctx) => {
+    let counted = 0;
+    const lines = value.split(/\r?\n/);
+    for (const [index, raw] of lines.entries()) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      counted += 1;
+      if (counted > maxLines) {
+        ctx.addIssue({ code: "custom", message: `Keep it to ${maxLines} lines or fewer.` });
+        return;
+      }
+      const problem = check(line);
+      if (problem) {
+        ctx.addIssue({ code: "custom", message: `Line ${index + 1}: ${problem}` });
+        return;
+      }
+    }
+  });
+}
+
+const idleDelaySchema = z
+  .string()
+  .regex(/^\s*(\d+(\.\d+)?)?\s*$/, "Enter a number of seconds from 0 to 3600.")
+  .refine(
+    (value) => Number(value) <= MAX_IDLE_DELAY_SECONDS,
+    "Enter a number of seconds from 0 to 3600.",
+  );
+
+const modelOverridesSchema = linesSchema((line) => {
+  const eq = line.indexOf("=");
+  const provider = eq === -1 ? "" : line.slice(0, eq).trim();
+  const model = eq === -1 ? "" : line.slice(eq + 1).trim();
+  return /^[\w.-]+$/.test(provider) && /^[\w.:/@-]+$/.test(model)
+    ? null
+    : "write provider = model, for example claude-code = claude-haiku-5-5.";
+}, 20);
+
+const replyListSchema = linesSchema((line) => {
+  const bar = line.indexOf("|");
+  const label = bar === -1 ? "" : line.slice(0, bar).trim();
+  const text = (bar === -1 ? line : line.slice(bar + 1)).trim();
+  if (!text) return "add the text to send after the |.";
+  if (label.length > 80) return "keep the label to 80 characters.";
+  if (text.length > 2_000) return "keep the text to 2000 characters.";
+  return null;
+}, 20);
 
 export default function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
@@ -76,8 +140,12 @@ export default function plugin(bb: BbPluginApi) {
 
   const settings = bb.settings.define({
     autoSendDelaySeconds: {
+      // Stays a string: it was one when it shipped, and values saved then
+      // must keep loading. The schema holds new saves to 0-3600 seconds.
       type: "string",
       label: "Auto-send idle delay (seconds)",
+      description: "How long a thread stays idle before an armed prompt sends, from 0 to 3600.",
+      experimental_schema: idleDelaySchema,
       default: String(DEFAULT_IDLE_DELAY_SECONDS),
     },
     threadEnd: {
@@ -116,6 +184,7 @@ export default function plugin(bb: BbPluginApi) {
       description:
         "One per line: provider = model, for example claude-code = claude-haiku-5-5. Leave empty to use each provider's fastest model.",
       experimental_multiline: true,
+      experimental_schema: modelOverridesSchema,
       default: "",
     },
     quickReplyTap: {
@@ -133,6 +202,7 @@ export default function plugin(bb: BbPluginApi) {
       description:
         "One per line: Label | text to send, or just the text. After a failure the first one retries the failed turn.",
       experimental_multiline: true,
+      experimental_schema: replyListSchema,
       default: DEFAULT_AFTER_STOP,
     },
     quickRepliesAfterDone: {
@@ -141,6 +211,7 @@ export default function plugin(bb: BbPluginApi) {
       description:
         "One per line. Shown when AI suggestions are off or could not answer. Leave empty to show the short prompts you type most, learned from prompt history on this machine (needs snippet suggestions on).",
       experimental_multiline: true,
+      experimental_schema: replyListSchema,
       default: "",
     },
     quickRepliesAnyTime: {
@@ -148,6 +219,7 @@ export default function plugin(bb: BbPluginApi) {
       label: "Without AI suggestions",
       description: "One per line. Shown after your usual chips when AI suggestions are off or could not answer, and offered as you type.",
       experimental_multiline: true,
+      experimental_schema: replyListSchema,
       default: DEFAULT_ANY_TIME,
     },
   });
@@ -175,7 +247,7 @@ export default function plugin(bb: BbPluginApi) {
     // genuinely unparseable value falls back to the default.
     idleDelayMs =
       Number.isFinite(seconds) && seconds >= 0
-        ? Math.min(seconds, 3_600) * 1_000
+        ? Math.min(seconds, MAX_IDLE_DELAY_SECONDS) * 1_000
         : DEFAULT_IDLE_DELAY_SECONDS * 1_000;
     threadEndMode = values.threadEnd === "delete" ? "delete" : "promote";
     mineHistory = values.mineHistory !== "off";
@@ -290,23 +362,28 @@ export default function plugin(bb: BbPluginApi) {
     return results;
   }
 
+  // Archived threads take no new prompts, so their history is read once and
+  // reused by every later scan until the user asks for a rescan.
+  const archivedHistory = createArchivedHistoryCache();
+
   /**
    * Every project's and every recent thread's prompt history, flattened and
    * stripped of injected input. One unreadable source is skipped rather than
    * sinking the whole scan.
    */
-  async function loadHistory(): Promise<HistoryPrompt[]> {
+  async function loadHistory({ refresh }: LoadHistoryOptions): Promise<HistoryPrompt[]> {
+    /** A source's prompts, or null when it could not be read. */
     async function read(
       label: string,
       load: () => Promise<HistoryEntryLike[]>,
-    ): Promise<HistoryPrompt[]> {
+    ): Promise<HistoryPrompt[] | null> {
       try {
         const entries = await load();
         return entries.flatMap(toHistoryPrompt);
       } catch (error) {
         if (!disposed)
           bb.log.warn(`prompt history unavailable for ${label}: ${errorText(error)}`);
-        return [];
+        return null;
       }
     }
 
@@ -319,20 +396,34 @@ export default function plugin(bb: BbPluginApi) {
       host.listThreads({ limit: THREAD_SCAN_LIMIT }),
     ]);
 
+    if (refresh) archivedHistory.clear();
+    archivedHistory.retain(threads.map((thread) => thread.id));
+    let reused = 0;
     const [perProject, perThread] = await Promise.all([
-      mapLimit(projects, HISTORY_CONCURRENCY, (project) =>
-        read(project.id, () => host.projectHistory(project.id, HISTORY_LIMIT)),
+      mapLimit(projects, HISTORY_CONCURRENCY, async (project) =>
+        (await read(project.id, () => host.projectHistory(project.id, HISTORY_LIMIT))) ?? [],
       ),
-      mapLimit(threads, HISTORY_CONCURRENCY, (thread) =>
-        read(thread.id, () => host.threadHistory(thread.id, HISTORY_LIMIT)),
-      ),
+      mapLimit(threads, HISTORY_CONCURRENCY, async (thread) => {
+        const cached = archivedHistory.get(thread);
+        if (cached) {
+          reused += 1;
+          return cached;
+        }
+        const prompts = await read(thread.id, () =>
+          host.threadHistory(thread.id, HISTORY_LIMIT),
+        );
+        if (prompts === null) return [];
+        archivedHistory.set(thread, prompts);
+        return prompts;
+      }),
     ]);
     const fromProjects = perProject.flat();
     const fromThreads = perThread.flat();
     if (!disposed)
       bb.log.info(
         `scanned ${projects.length} projects (${fromProjects.length} prompts) ` +
-          `and ${threads.length} threads (${fromThreads.length} prompts)`,
+          `and ${threads.length} threads (${fromThreads.length} prompts, ` +
+          `${reused} archived from cache)`,
       );
     return [...fromProjects, ...fromThreads];
   }
@@ -985,11 +1076,24 @@ export default function plugin(bb: BbPluginApi) {
   });
 
   // ---- Scheduled sends: fire due prompts regardless of idle state ----
+  //
+  // One thread's due prompts go out in order, one at a time; different threads
+  // send side by side, so one slow thread cannot hold up the rest.
   bb.background.schedule("scheduled-send", "* * * * *", async () => {
+    const byThread = new Map<string, Prompt[]>();
     for (const prompt of store.listDue(Date.now())) {
       if (prompt.threadId === null) continue;
-      await operations.sendPrompt(prompt, prompt.threadId, "scheduled");
+      const queue = byThread.get(prompt.threadId) ?? [];
+      queue.push(prompt);
+      byThread.set(prompt.threadId, queue);
     }
+    await mapLimit([...byThread], SCHEDULED_SEND_CONCURRENCY, async ([threadId, prompts]) => {
+      for (const prompt of prompts) {
+        await operations.sendPrompt(prompt, threadId, "scheduled").catch((error) => {
+          bb.log.error(`scheduled send failed for prompt ${prompt.id}: ${errorText(error)}`);
+        });
+      }
+    });
   });
 
   // ---- Agent awareness ----
@@ -999,7 +1103,7 @@ export default function plugin(bb: BbPluginApi) {
     const project =
       projectId === null || projectId === undefined
         ? 0
-        : store.listQueued({ scope: "project", projectId }).length;
+        : store.countQueuedByProject(projectId);
     if (queued === 0 && project === 0) return null;
     const parts: string[] = [];
     if (queued > 0)
@@ -1053,11 +1157,5 @@ export default function plugin(bb: BbPluginApi) {
   });
 
   // ---- CLI: bb prompts ----
-  bb.cli.register({
-    name: "prompts",
-    summary:
-      "Prompt queue + snippets: stash prompts, auto-send on idle, reusable templates",
-    commands: [...CLI_COMMANDS],
-    run: createCliRunner({ store, operations, miner, notify }),
-  });
+  bb.cli.register(createCli({ store, operations, miner, notify }));
 }

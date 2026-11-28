@@ -108,7 +108,23 @@ export const MIGRATIONS: string[] = [
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (project_id, key)
   )`,
+  // --- query plans ---------------------------------------------------------
+  // History reads (`listAllUsed`, `listRecentlyUsed`, `pruneUsed`) walked the
+  // whole table and sorted it; this lets them read used rows newest first.
+  `CREATE INDEX IF NOT EXISTS idx_prompts_used ON prompts (status, used_at)`,
+  // The queue order is `position, created_at`. The first two indexes stopped
+  // at `position`, so every queue read and `nextArmed` sorted the tail in a
+  // temp B-tree. These replace them; the old ones are their prefixes.
+  `CREATE INDEX IF NOT EXISTS idx_prompts_thread_order ON prompts (scope, thread_id, status, position, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_prompts_project_order ON prompts (scope, project_id, status, position, created_at)`,
+  `DROP INDEX IF EXISTS idx_prompts_scope`,
+  `DROP INDEX IF EXISTS idx_prompts_project`,
+  // `dismissedReplies` reads one project's feedback newest first.
+  `CREATE INDEX IF NOT EXISTS idx_reply_feedback_recent ON quick_reply_feedback (project_id, updated_at)`,
 ];
+
+/** Bound parameters per `IN (...)` read, well under SQLite's variable limit. */
+const IN_CHUNK = 500;
 
 export type Scope = "thread" | "project" | "global";
 export type UsedVia =
@@ -577,6 +593,17 @@ export function createStore(db: Db, now: () => number = Date.now) {
     return row ? rowToPrompt(row) : null;
   }
 
+  /** Queued project-scoped prompts, counted in the index. */
+  function countQueuedByProject(projectId: string): number {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM prompts
+         WHERE scope = 'project' AND project_id = ? AND status = 'queued'`,
+      )
+      .get(projectId) as { n: number };
+    return row.n;
+  }
+
   function countQueued(threadId: string): number {
     const row = db
       .prepare(
@@ -729,6 +756,19 @@ export function createStore(db: Db, now: () => number = Date.now) {
     return getSnippet(id)!;
   }
 
+  /**
+   * Run `fn` in one SQLite transaction: it commits when `fn` returns and rolls
+   * back when it throws. Nested calls become savepoints. `fn` must be
+   * synchronous; better-sqlite3 cannot hold a transaction across an await.
+   */
+  function transaction<T>(fn: () => T): T {
+    let result: T;
+    db.transaction(() => {
+      result = fn();
+    })();
+    return result!;
+  }
+
   function updateSnippet(input: {
     id: string;
     title?: string;
@@ -740,31 +780,37 @@ export function createStore(db: Db, now: () => number = Date.now) {
   }): Snippet | null {
     const existing = getSnippet(input.id);
     if (!existing) return null;
-    const groupId =
-      input.groupName === undefined
-        ? existing.groupId
-        : ensureGroup(input.groupName);
-    db.prepare(
-      `UPDATE snippets SET title = ?, body = ?, description = ?, keywords = ?, group_id = ?, project_id = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(
-      input.title ?? existing.title,
-      input.body ?? existing.body,
-      input.description ?? existing.description,
-      input.keywords ?? existing.keywords,
-      groupId,
-      input.projectId === undefined ? existing.projectId : input.projectId,
-      now(),
-      input.id,
-    );
-    pruneEmptyGroups();
-    return getSnippet(input.id);
+    // One transaction, so a crash between the update and the prune can never
+    // leave an empty group behind, nor a group created for nothing.
+    return transaction(() => {
+      const groupId =
+        input.groupName === undefined
+          ? existing.groupId
+          : ensureGroup(input.groupName);
+      db.prepare(
+        `UPDATE snippets SET title = ?, body = ?, description = ?, keywords = ?, group_id = ?, project_id = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        input.title ?? existing.title,
+        input.body ?? existing.body,
+        input.description ?? existing.description,
+        input.keywords ?? existing.keywords,
+        groupId,
+        input.projectId === undefined ? existing.projectId : input.projectId,
+        now(),
+        input.id,
+      );
+      pruneEmptyGroups();
+      return getSnippet(input.id);
+    });
   }
 
   function deleteSnippet(id: string): boolean {
-    const result = db.prepare(`DELETE FROM snippets WHERE id = ?`).run(id);
-    pruneEmptyGroups();
-    return result.changes === 1;
+    return transaction(() => {
+      const result = db.prepare(`DELETE FROM snippets WHERE id = ?`).run(id);
+      pruneEmptyGroups();
+      return result.changes === 1;
+    });
   }
 
   function pruneEmptyGroups(): void {
@@ -823,12 +869,22 @@ export function createStore(db: Db, now: () => number = Date.now) {
   }
 
   function fillValuesFor(tokens: string[]): Record<string, string> {
+    const keys = [...new Set(tokens.map((token) => token.toLowerCase()))];
+    const found = new Map<string, string>();
+    for (let start = 0; start < keys.length; start += IN_CHUNK) {
+      const chunk = keys.slice(start, start + IN_CHUNK);
+      const rows = db
+        .prepare(
+          `SELECT token, value FROM fill_values
+           WHERE token IN (${chunk.map(() => "?").join(", ")})`,
+        )
+        .all(...chunk) as { token: string; value: string }[];
+      for (const row of rows) found.set(row.token, row.value);
+    }
     const out: Record<string, string> = {};
     for (const token of tokens) {
-      const row = db
-        .prepare(`SELECT value FROM fill_values WHERE token = ?`)
-        .get(token.toLowerCase()) as { value: string } | undefined;
-      if (row) out[token] = row.value;
+      const value = found.get(token.toLowerCase());
+      if (value !== undefined) out[token] = value;
     }
     return out;
   }
@@ -896,6 +952,7 @@ export function createStore(db: Db, now: () => number = Date.now) {
     listDue,
     nextArmed,
     countQueued,
+    countQueuedByProject,
     setArmedForThread,
     isPaused,
     setPaused,
@@ -917,6 +974,7 @@ export function createStore(db: Db, now: () => number = Date.now) {
     recordReplyFeedback,
     replyFeedback,
     dismissedReplies,
+    transaction,
   };
 }
 

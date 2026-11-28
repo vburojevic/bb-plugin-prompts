@@ -12,11 +12,18 @@
 //   - T3 measures the pill against bb's OWN composer buttons, not a fixed 44pt.
 //     bb scopes touch sizing to narrow viewports, so a flat minimum would fail
 //     the host itself on a tablet.
-//   - T7 queues a real prompt and does not clean up after itself. Remove the
-//     "regression check mobile-*" rows with `bb prompts rm` when you are done.
+//   - T7 queues a real prompt per device. The run deletes every
+//     "regression check mobile-*" prompt it left on the demo thread before it
+//     exits, pass or fail.
+//
+// Point it at the same throwaway bb as `npm run screenshots` (its own data
+// folder and ports, for example
+// `npx bb-app --data-dir /tmp/demo-bb --server-port 47286 --host-daemon-port 47287`),
+// never the bb you work in.
 import { chromium, devices } from "playwright";
 
-const APP = process.env.BB_APP_URL ?? "http://localhost:16581";
+// Same default as capture-screenshots.mjs, so one demo bb serves both.
+const APP = process.env.BB_APP_URL ?? "http://127.0.0.1:47286";
 const PROJECT = process.env.BB_DEMO_PROJECT;
 const THREAD = process.env.BB_DEMO_THREAD;
 
@@ -29,6 +36,8 @@ if (!PROJECT || !THREAD) {
 }
 
 const URL = `${APP}/projects/${PROJECT}/threads/${THREAD}`;
+/** The prompts T7 writes (`regression check ${stamp}`), recognisable by their text. */
+const REGRESSION_PREFIX = "regression check mobile-";
 
 const TARGETS = [
   { name: "iPhone 15", device: devices["iPhone 15"], expectCompact: true },
@@ -258,7 +267,39 @@ async function run(target) {
   }
 }
 
-for (const t of TARGETS) await run(t);
+/** One plugin RPC over bb's HTTP API: `{ ok: true, result }` on success. */
+async function rpc(method, input) {
+  const response = await fetch(`${APP}/api/v1/plugins/prompts/rpc/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok || body?.ok !== true)
+    throw new Error(`${method}: HTTP ${response.status} ${JSON.stringify(body?.error ?? body)}`);
+  return body.result;
+}
+
+/** Delete every T7 prompt left on the demo thread; returns how many. */
+async function cleanUp() {
+  const { threadPrompts } = await rpc("listPrompts", { threadId: THREAD, projectId: PROJECT });
+  const leftovers = threadPrompts.filter((prompt) => prompt.text.startsWith(REGRESSION_PREFIX));
+  for (const prompt of leftovers) await rpc("deletePrompt", { id: prompt.id });
+  return leftovers.length;
+}
+
+try {
+  for (const t of TARGETS) await run(t);
+} finally {
+  try {
+    console.log(`\nCleaned up ${await cleanUp()} "${REGRESSION_PREFIX}*" prompt(s).`);
+  } catch (error) {
+    console.error(
+      `\nCould not clean up the "${REGRESSION_PREFIX}*" prompts: ${error}\n` +
+        "Remove them from the demo thread's queue by hand.",
+    );
+  }
+}
 
 console.log("\n================ SUMMARY ================");
 const failed = results.filter((r) => !r.ok);
