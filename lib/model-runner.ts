@@ -232,7 +232,8 @@ export function cliInvocation(
         "json",
         "--json-schema",
         SCHEMA_TEXT,
-        `--print=${prompt}`,
+        // Node refuses an argument with a NUL byte; the model loses nothing.
+        `--print=${prompt.replaceAll("\0", "")}`,
       ],
       input: "",
     };
@@ -356,6 +357,37 @@ const REASON: Record<CliFailure, string> = {
 };
 
 // ---------------------------------------------------------------------------
+// agy's saved conversations.
+
+/** agy titles a conversation with the start of its prompt; ours all open so. */
+export const AGY_TITLE_PREFIX = "You are writing quick replies";
+/**
+ * A quick-reply conversation this old is never in use: an agy call is killed
+ * at 110s. `agy conversations list` shows minutes, hence the extra minute.
+ */
+export const AGY_STALE_MS = 4 * 60_000;
+
+const LIST_ROW =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+[\d.]+\s*[KMGT]?i?B\s+(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})\s+\S+\s+(.*)$/i;
+
+/**
+ * Quick-reply conversations `agy conversations list` shows that no call is
+ * using: left by a call that was aborted or timed out, which prints no
+ * envelope and so no id to delete.
+ */
+export function staleAgyConversations(listing: string, nowMs: number): string[] {
+  const out: string[] = [];
+  for (const line of listing.split(/\r?\n/)) {
+    const row = LIST_ROW.exec(line.trim());
+    if (!row || !row[7]!.startsWith(AGY_TITLE_PREFIX)) continue;
+    const [, id, year, month, day, hour, minute] = row;
+    const modified = new Date(+year!, +month! - 1, +day!, +hour!, +minute!).getTime();
+    if (nowMs - modified > AGY_STALE_MS) out.push(id!);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // The runner.
 
 export function createModelRunner(deps: RunnerDeps) {
@@ -363,6 +395,36 @@ export function createModelRunner(deps: RunnerDeps) {
   const skipUntil = new Map<string, number>();
   const strikes = new Map<string, number>();
   let counter = 0;
+  let agySweep: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  function agyExec(location: CliLocation, args: string[]): Promise<ExecResult> {
+    return deps.exec(location.file, args, {
+      input: "",
+      cwd: deps.workdir,
+      env: { ...cliEnv(deps.env), PATH: location.path },
+      signal: AbortSignal.timeout(30_000),
+    });
+  }
+
+  /** Delete the quick-reply conversations agy kept from calls that never finished. */
+  async function sweepAgy(): Promise<number> {
+    const location = await deps.locate("agy");
+    if (location === null || disposed) return 0;
+    const listed = await agyExec(location, ["conversations", "list", "--limit", "0", "--sort", "age"]);
+    const ids = staleAgyConversations(listed.stdout, now());
+    if (ids.length > 0 && !disposed) await agyExec(location, ["conversations", "clean", "--yes", ...ids]);
+    return ids.length;
+  }
+
+  function sweepAgyLater(): void {
+    if (agySweep !== null || disposed) return;
+    agySweep = setTimeout(() => {
+      agySweep = null;
+      void sweepAgy().catch(() => {});
+    }, AGY_STALE_MS + 60_000);
+    agySweep.unref?.();
+  }
 
   function skip(providerId: string, kind: CliFailure, detail: string): void {
     let ms = CLI_RETRY_MS;
@@ -429,25 +491,30 @@ export function createModelRunner(deps: RunnerDeps) {
         void deps.removeFile(files.outputFile).catch(() => {});
         void deps.removeFile(files.schemaFile).catch(() => {});
       }
-      // agy keeps every conversation; this one is ours and is not worth keeping.
-      if (conversationId !== null && location !== null)
-        void deps
-          .exec(location.file, ["conversations", "clean", "--yes", conversationId], {
-            input: "",
-            cwd: deps.workdir,
-            env: { ...cliEnv(deps.env), PATH: location.path },
-            signal: AbortSignal.timeout(30_000),
-          })
-          .catch(() => {});
+      // agy keeps every conversation; ours are not worth keeping. A call that
+      // ended without an id (aborted, killed) is swept once it is stale.
+      if (invocation.binary === "agy" && location !== null) {
+        if (conversationId !== null)
+          void agyExec(location, ["conversations", "clean", "--yes", conversationId]).catch(() => {});
+        else sweepAgyLater();
+      }
     }
   }
 
-  return async function run(request: ModelRequest, signal: AbortSignal): Promise<string> {
+  async function run(request: ModelRequest, signal: AbortSignal): Promise<string> {
     const fromCli = await viaCli(request, signal);
     if (fromCli !== null) return fromCli;
     if (signal.aborted) throw new Error("aborted");
     return deps.hidden(request, signal);
-  };
+  }
+
+  function dispose(): void {
+    disposed = true;
+    if (agySweep !== null) clearTimeout(agySweep);
+    agySweep = null;
+  }
+
+  return { run, sweepAgy, dispose };
 }
 
 // ---------------------------------------------------------------------------
@@ -556,7 +623,6 @@ export interface HelperRow {
   title?: string | null;
   visibility?: string | null;
   createdAt?: number | null;
-  archivedAt?: number | null;
 }
 
 /**

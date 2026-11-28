@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ModelRequest } from "./ai-service";
-import { parseSuggestReply, REPLY_SCHEMA } from "./ai-replies";
+import { buildSuggestPrompt, parseSuggestReply, REPLY_SCHEMA } from "./ai-replies";
 import {
   classifyCliFailure,
   cliDetail,
@@ -10,7 +10,10 @@ import {
   createCliLocator,
   createHiddenRunner,
   createModelRunner,
+  AGY_STALE_MS,
+  AGY_TITLE_PREFIX,
   HELPER_STALE_MS,
+  staleAgyConversations,
   orphanHelpers,
   parseLoginPath,
   PATH_MARKER,
@@ -49,7 +52,7 @@ function setup(exec: (call: Call) => ExecResult | Promise<ExecResult>, options: 
   const warnings: string[] = [];
   const files = new Map<string, string>();
   const installed = options.installed ?? ["claude", "codex", "agy"];
-  const run = createModelRunner({
+  const runner = createModelRunner({
     exec: async (file, args, opts) => {
       const call = { file, args, input: opts.input, cwd: opts.cwd, env: opts.env };
       calls.push(call);
@@ -78,7 +81,8 @@ function setup(exec: (call: Call) => ExecResult | Promise<ExecResult>, options: 
     now: () => clock,
   });
   const modelCalls = () => calls.filter((call) => !call.args.includes("conversations"));
-  return { run, calls, modelCalls, hidden, warnings, files, advance: (ms: number) => (clock += ms) };
+  const run = runner.run;
+  return { run, runner, calls, modelCalls, hidden, warnings, files, advance: (ms: number) => (clock += ms) };
 }
 
 const signal = () => new AbortController().signal;
@@ -157,6 +161,11 @@ describe("cliInvocation", () => {
       JSON.stringify(REPLY_SCHEMA),
       "--print=--yolo; rm -rf ~",
     ]);
+  });
+
+  it("drops NUL bytes from agy's prompt, which Node would refuse", () => {
+    const call = cliInvocation({ providerId: "antigravity", model: null, reasoningLevel: null, prompt: "a\0b" }, files)!;
+    expect(call.args.at(-1)).toBe("--print=ab");
   });
 
   it("leaves out the model and effort the request does not name", () => {
@@ -554,5 +563,79 @@ describe("orphanHelpers", () => {
         (id) => id === "thr_live",
       ),
     ).toEqual(["thr_orphan"]);
+  });
+});
+
+describe("agy conversation sweep", () => {
+  const at = (y: number, mo: number, d: number, h: number, mi: number) => new Date(y, mo - 1, d, h, mi).getTime();
+  const listing = [
+    "Saved conversations: 4 (total 2.3 MB)",
+    "",
+    "ID                                    SIZE     MODIFIED          STATUS  TITLE",
+    "80dda8ab-66f9-49ab-8a89-dd37a2b0a484  576.0 KB  2026-11-28 20:20  idle    You are writing quick replies: the next messages a user is …",
+    "84510915-e0dd-46c2-9d50-adb032a8f4fb  576.0 KB  2026-11-28 20:29  idle    You are writing quick replies: the next messages a user is …",
+    "7beabc24-0a6b-447b-ba0b-6db923c673e0  56.4 MB  2026-11-28 12:59  idle    Optimize Admiral Plugin Architecture",
+    "e303b880-7d69-414a-9c5a-9e67c37f588b  1 MB  2026-11-27 18:23  idle    you are writing quick replies, lowercase is someone else",
+  ].join("\n");
+
+  it("takes only stale conversations titled like the quick-replies prompt", () => {
+    expect(staleAgyConversations(listing, at(2026, 11, 28, 20, 30))).toEqual(["80dda8ab-66f9-49ab-8a89-dd37a2b0a484"]);
+    expect(staleAgyConversations("", 0)).toEqual([]);
+  });
+
+  it("matches what the real prompt opens with", () => {
+    const prompt = buildSuggestPrompt({
+      title: null,
+      outcome: "finished",
+      messages: [],
+      habits: [],
+      snippets: [],
+      voice: [],
+      avoid: [],
+      limit: 3,
+    });
+    expect(prompt.startsWith(AGY_TITLE_PREFIX)).toBe(true);
+  });
+
+  it("sweeps after an aborted agy call, which leaves no id to delete", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const { runner, calls, advance } = setup((call) => {
+        if (call.args[0] === "conversations" && call.args[1] === "list") return ok(listing);
+        if (call.args[0] === "conversations") return ok("");
+        controller.abort();
+        return { stdout: "", stderr: "", code: null };
+      });
+      await expect(runner.run(request("antigravity"), controller.signal)).rejects.toThrow("aborted");
+      expect(calls).toHaveLength(1);
+      advance(at(2026, 11, 28, 20, 30));
+      await vi.advanceTimersByTimeAsync(AGY_STALE_MS + 60_001);
+      expect(calls.map((call) => call.args.slice(0, 2).join(" "))).toEqual([
+        "--model small-1",
+        "conversations list",
+        "conversations clean",
+      ]);
+      expect(calls[2]!.args).toEqual(["conversations", "clean", "--yes", "80dda8ab-66f9-49ab-8a89-dd37a2b0a484"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sweeps nothing after dispose", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const { runner, calls } = setup(() => {
+        controller.abort();
+        return { stdout: "", stderr: "", code: null };
+      });
+      await expect(runner.run(request("antigravity"), controller.signal)).rejects.toThrow("aborted");
+      runner.dispose();
+      await vi.advanceTimersByTimeAsync(AGY_STALE_MS + 60_001);
+      expect(calls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -589,7 +589,7 @@ export default function plugin(bb: BbPluginApi) {
     avoid: (projectId) => store.dismissedReplies(projectId),
     catalog: catalogFor,
     overrides: () => modelOverrides,
-    run: runModel,
+    run: runModel.run,
     kvGet: (key) => bb.storage.kv.get(key),
     kvSet: (key, value) => bb.storage.kv.set(key, value as never),
     kvDelete: (key) => bb.storage.kv.delete(key),
@@ -606,6 +606,7 @@ export default function plugin(bb: BbPluginApi) {
     await sweepHelpers().catch((error) => {
       if (!disposed) bb.log.warn(`quick replies: helper sweep failed: ${errorText(error)}`);
     });
+    await runModel.sweepAgy().catch(() => 0);
     const dropped = await ai
       .sweep(async (threadIds) => {
         const rows = (await bb.sdk.threads.list({
@@ -1042,6 +1043,7 @@ export default function plugin(bb: BbPluginApi) {
     disposed = true;
     clearTimeout(sweepTimer);
     clearTimeout(warmTimer);
+    runModel.dispose();
     ai.dispose();
     helpers.dispose();
     for (const timer of idleTimers.values()) clearTimeout(timer);
