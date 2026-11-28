@@ -125,12 +125,43 @@ describe("the composer pill's state", () => {
     expect(failed.label).toContain("still queued");
   });
 
-  it("holds the pause state even with only scheduled prompts", () => {
+  /**
+   * Pausing holds armed prompts only; a scheduled send fires on the clock
+   * anyway. A hold with nothing armed used to read "on hold, 0 prompts armed".
+   */
+  it("shows scheduled, not on hold, when a paused thread has only scheduled prompts", () => {
     const state = describeQueue(
       queue({ threadPrompts: [prompt({ sendAt: NOW + 60_000 })], paused: true }),
       { now: NOW },
     );
+    expect(state.kind).toBe("scheduled");
+    expect(state.icon).toBe("Calendar");
+    expect(state.label).not.toContain("on hold");
+    expect(state.label).not.toContain("0 prompts armed");
+  });
+
+  it("stays quiet when a paused thread holds nothing that sends on its own", () => {
+    const state = describeQueue(
+      queue({ threadPrompts: [prompt({})], paused: true }),
+      { now: NOW },
+    );
+    expect(state.kind).toBe("queued");
+    expect(state.label).not.toContain("on hold");
+  });
+
+  it("names the armed count when a hold has armed and scheduled prompts", () => {
+    const state = describeQueue(
+      queue({
+        threadPrompts: [
+          prompt({ id: "pq_1", autoSend: true }),
+          prompt({ id: "pq_2", sendAt: NOW + 60_000 }),
+        ],
+        paused: true,
+      }),
+      { now: NOW },
+    );
     expect(state.kind).toBe("paused");
+    expect(state.label).toContain("on hold, 1 prompt armed");
   });
 
   /**

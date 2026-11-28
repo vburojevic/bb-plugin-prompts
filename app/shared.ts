@@ -1,6 +1,15 @@
 // Types, formatting, and the realtime/fetch plumbing every surface shares.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  experimental_usePluginId,
   useBbContext,
   useComposer,
   useRealtime,
@@ -26,24 +35,52 @@ export type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 // ---------------------------------------------------------------------------
 
 /**
+ * The id bb installed this plugin under. "prompts" from the marketplace, but a
+ * copy installed under another name gets its own id, and its rpc route with
+ * it. Learned from the composer pills, which render before any plus-menu row
+ * can run.
+ */
+let directRpcPluginId = "prompts";
+
+/** Keep `callRpcDirect` pointed at this install's rpc route. */
+export function useDirectRpcPluginId(): void {
+  const pluginId = experimental_usePluginId();
+  if (pluginId) directRpcPluginId = pluginId;
+}
+
+/**
  * Rpc for host-rendered callbacks (the composer's plus-menu rows) that cannot
  * use the useRpc hook — they are not React components. Same wire as the hook:
- * the local-auth plugin rpc route.
+ * the local-auth plugin rpc route. A proxy error page or a dropped connection
+ * rejects with a plain message instead of a JSON parse error.
  */
 export async function callRpcDirect(
   method: string,
   input: unknown,
 ): Promise<unknown> {
-  const response = await fetch(`/api/v1/plugins/prompts/rpc/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  const envelope = (await response.json()) as
+  const response = await fetch(
+    `/api/v1/plugins/${encodeURIComponent(directRpcPluginId)}/rpc/${encodeURIComponent(method)}`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
+  type Envelope =
     | { ok: true; result: unknown }
-    | { ok: false; error: { message?: string } };
+    | { ok: false; error?: { message?: string } };
+  const envelope = (await response.json().catch(() => null)) as Envelope | null;
+  if (envelope === null || typeof envelope !== "object")
+    throw new Error(
+      response.ok
+        ? "Prompts rpc returned an unreadable answer"
+        : `Prompts rpc failed (HTTP ${response.status})`,
+    );
   if (!envelope.ok)
-    throw new Error(envelope.error?.message ?? "Prompts rpc failed");
+    throw new Error(
+      envelope.error?.message ??
+        (response.ok ? "Prompts rpc failed" : `Prompts rpc failed (HTTP ${response.status})`),
+    );
   return envelope.result;
 }
 
@@ -137,6 +174,30 @@ export function usePromptSignal(
 }
 
 /**
+ * Call `onReconnect` when the realtime socket comes back after a drop.
+ * Realtime events are not replayed, so whatever changed while it was down
+ * arrives only through a refetch.
+ */
+export function useRealtimeReconnect(
+  onReconnect: () => void,
+  enabled = true,
+): void {
+  const sdk = useSdk();
+  const onReconnectRef = useRef(onReconnect);
+  onReconnectRef.current = onReconnect;
+  useEffect(() => {
+    if (!enabled) return;
+    return sdk.subscribe({
+      event: "realtime:connection",
+      callback: (event) => {
+        if (event.state === "connected" && event.reconnected)
+          onReconnectRef.current();
+      },
+    });
+  }, [sdk, enabled]);
+}
+
+/**
  * Call `onChange` whenever bb's own message queue for `threadId` changes: a
  * message queued from the composer, edited or deleted in bb's queue card, or
  * delivered at a turn boundary. bb announces each of those as a
@@ -177,47 +238,158 @@ export function useNativeQueueChanges(
 
   // The reconnect that matters is the one of the socket carrying these
   // events, not the app's own: refetch when it is back.
-  useEffect(() => {
-    if (!enabled || threadId === null) return;
-    return sdk.subscribe({
-      event: "realtime:connection",
-      callback: (event) => {
-        if (event.state === "connected" && event.reconnected) onChangeRef.current();
-      },
-    });
-  }, [sdk, threadId, enabled]);
+  useRealtimeReconnect(() => onChangeRef.current(), enabled && threadId !== null);
 }
 
 // ---------------------------------------------------------------------------
 // Data hooks
 // ---------------------------------------------------------------------------
 
+// One queue read per scope, shared by every surface showing it. A thread's
+// composer mounts the pill, the armed banner and (when open) the popover, and
+// each used to fetch and refetch the same `listPrompts` on its own: three
+// round trips per change for one answer.
+
+interface QueueSnapshot {
+  data: QueueData;
+  state: LoadState;
+}
+
+interface QueueEntry {
+  snapshot: QueueSnapshot;
+  listeners: Set<() => void>;
+  /** Mounted, enabled readers in mount order; the first handles signals. */
+  readers: string[];
+  /** Kept current by a mounted reader since the last read. */
+  live: boolean;
+  inflight: boolean;
+  /** A refresh asked for while a read was running: read again after it. */
+  again: boolean;
+  rpc: Rpc | null;
+}
+
+const queueEntries = new Map<string, QueueEntry>();
+
+function queueKey(scope: QueueScope): string {
+  return `${scope.threadId ?? ""}|${scope.projectId ?? ""}`;
+}
+
+function queueEntry(key: string): QueueEntry {
+  let entry = queueEntries.get(key);
+  if (entry === undefined) {
+    entry = {
+      snapshot: { data: EMPTY_QUEUE, state: "loading" },
+      listeners: new Set(),
+      readers: [],
+      live: false,
+      inflight: false,
+      again: false,
+      rpc: null,
+    };
+    queueEntries.set(key, entry);
+  }
+  return entry;
+}
+
+function publishQueue(entry: QueueEntry, snapshot: QueueSnapshot): void {
+  entry.snapshot = snapshot;
+  for (const listener of entry.listeners) listener();
+}
+
+function readQueue(entry: QueueEntry, scope: QueueScope): void {
+  const rpc = entry.rpc;
+  if (rpc === null) return;
+  if (entry.inflight) {
+    entry.again = true;
+    return;
+  }
+  entry.inflight = true;
+  void rpc
+    .call("listPrompts", { threadId: scope.threadId, projectId: scope.projectId })
+    .then(
+      (data) => publishQueue(entry, { data, state: "ready" }),
+      () => publishQueue(entry, { data: entry.snapshot.data, state: "error" }),
+    )
+    .finally(() => {
+      entry.inflight = false;
+      if (entry.again) {
+        entry.again = false;
+        readQueue(entry, scope);
+      }
+    });
+}
+
+/** Forget every shared queue read. Tests only: each test starts cold. */
+export function resetQueueStore(): void {
+  queueEntries.clear();
+}
+
 /**
  * The queue for one surface. Exposes a real load state: a failed fetch used to
  * render as "No queued prompts", which is the one message guaranteed to make
  * someone retype a prompt they had already saved.
+ *
+ * Every surface on the same scope shares one read: mounting a second one
+ * reuses the first one's answer, and one realtime signal costs one refetch,
+ * however many are mounted. `enabled: false` keeps the last answer on screen
+ * and stops reading (a hidden side panel, a composer with no thread).
  */
 export function useQueue(scope: QueueScope, enabled = true) {
   const rpc = useRpc<typeof rpcContract>();
-  const [data, setData] = useState<QueueData>(EMPTY_QUEUE);
-  const [state, setState] = useState<LoadState>(enabled ? "loading" : "ready");
   const { threadId, projectId } = scope;
+  const key = queueKey(scope);
+  const readerId = useId();
+  const entry = queueEntry(key);
+  entry.rpc ??= rpc;
 
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const current = queueEntry(key);
+      current.listeners.add(listener);
+      return () => {
+        current.listeners.delete(listener);
+      };
+    },
+    [key],
+  );
+  const snapshot = useSyncExternalStore(
+    subscribe,
+    () => queueEntry(key).snapshot,
+    () => queueEntry(key).snapshot,
+  );
+
+  // Join as a reader. The first reader of a scope nobody was watching reads
+  // it; later ones reuse that answer, which signals keep current.
+  useEffect(() => {
+    if (!enabled) return;
+    const current = queueEntry(key);
+    current.rpc = rpc;
+    current.readers.push(readerId);
+    if (!current.live) {
+      current.live = true;
+      readQueue(current, { threadId, projectId });
+    }
+    return () => {
+      current.readers = current.readers.filter((id) => id !== readerId);
+      if (current.readers.length === 0) current.live = false;
+    };
+  }, [key, enabled, rpc, readerId, threadId, projectId]);
+
+  /** Read again now; after the read in flight when one is running. */
   const refresh = useCallback(() => {
     if (!enabled) return;
-    void rpc
-      .call("listPrompts", { threadId, projectId })
-      .then((result) => {
-        setData(result);
-        setState("ready");
-      })
-      .catch(() => setState("error"));
-  }, [rpc, threadId, projectId, enabled]);
+    const current = queueEntry(key);
+    current.rpc = rpc;
+    readQueue(current, { threadId, projectId });
+  }, [key, enabled, rpc, threadId, projectId]);
 
-  useEffect(refresh, [refresh]);
-  usePromptSignal(["queue"], { threadId, projectId }, refresh);
+  const leaderRefresh = useCallback(() => {
+    if (queueEntry(key).readers[0] === readerId) refresh();
+  }, [key, readerId, refresh]);
+  usePromptSignal(["queue"], { threadId, projectId }, leaderRefresh);
+  useRealtimeReconnect(leaderRefresh, enabled);
 
-  return { data, state, refresh, rpc };
+  return { data: snapshot.data, state: snapshot.state, refresh, rpc };
 }
 
 export function useSnippets(
@@ -244,6 +416,7 @@ export function useSnippets(
 
   useEffect(refresh, [refresh]);
   usePromptSignal(["snippets"], null, refresh);
+  useRealtimeReconnect(refresh, enabled);
 
   return { snippets, total, state, refresh };
 }

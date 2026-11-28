@@ -3,6 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { fillTokens, parseTokens } from "../lib/template";
+import { run } from "./actions";
 import {
   formatRelative,
   formatWhen,
@@ -31,6 +32,8 @@ import { cn } from "@/lib/utils";
 export interface FillInRequest {
   text: string;
   title: string;
+  /** What the confirm button does with the filled text: "Insert", "Queue"… */
+  confirmLabel?: string;
   /** Receives the filled text; the dialog closes either way. */
   complete: (filled: string) => void;
 }
@@ -40,11 +43,17 @@ export function FillInDialog({
   rpc,
   onDone,
   onCancel,
+  confirmLabel,
 }: {
   request: FillInRequest | null;
   rpc: Rpc;
   onDone: (filled: string) => void;
   onCancel: () => void;
+  /**
+   * The confirm button's label when the request names none. It says what
+   * happens next: a snippet being queued must not promise an insert.
+   */
+  confirmLabel?: string;
 }) {
   const tokens = useMemo(
     () => (request ? parseTokens(request.text) : []),
@@ -164,7 +173,9 @@ export function FillInDialog({
           <Button variant="outline" onClick={onCancel}>
             Cancel
           </Button>
-          <Button onClick={submit}>Insert</Button>
+          <Button onClick={submit}>
+            {request.confirmLabel ?? confirmLabel ?? "Insert"}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -220,6 +231,7 @@ function ScheduleFields({
   onChange: (next: string) => void;
   state: ScheduleState;
 }) {
+  const hintId = useId();
   return (
     <>
       <div className="flex flex-wrap gap-1.5">
@@ -239,9 +251,12 @@ function ScheduleFields({
         type="datetime-local"
         value={value}
         onChange={(event) => onChange(event.target.value)}
+        aria-label="Send at"
+        aria-describedby={hintId}
         aria-invalid={state.inPast || !state.valid}
       />
       <p
+        id={hintId}
         className={cn(
           "text-xs",
           state.inPast || !state.valid
@@ -283,7 +298,12 @@ export function ScheduleDialog({
   async function save(clear: boolean): Promise<void> {
     const sendAt = clear ? null : state.parsed;
     if (!clear && (!state.valid || state.inPast)) return;
-    await rpc.call("updatePrompt", { id: prompt!.id, sendAt });
+    const result = await run(
+      () => rpc.call("updatePrompt", { id: prompt!.id, sendAt }),
+      clear ? "Could not clear the schedule" : "Could not schedule the prompt",
+    );
+    // Failed: the dialog stays open with the chosen time.
+    if (result === undefined) return;
     refresh();
     onClose();
     toast.success(clear ? "Schedule cleared" : `Will send ${formatWhen(sendAt!)}`);
@@ -387,7 +407,12 @@ export function PromptEditor({
 
   async function save(): Promise<void> {
     if (prompt === null || !text.trim()) return;
-    await rpc.call("updatePrompt", { id: prompt.id, text: text.trim() });
+    const result = await run(
+      () => rpc.call("updatePrompt", { id: prompt.id, text: text.trim() }),
+      "Could not save the prompt",
+    );
+    // Failed: the dialog stays open, so the edit is not lost.
+    if (result === undefined) return;
     refresh();
     onClose();
   }
@@ -410,6 +435,7 @@ export function PromptEditor({
               void save();
             }
           }}
+          aria-label="Prompt text"
           className="min-h-32"
         />
         <DialogFooter>
@@ -469,8 +495,15 @@ export function SnippetEditor({
       groupName: current.groupName.trim() || null,
       projectId: current.projectId,
     };
-    if (current.id === null) await rpc.call("addSnippet", payload);
-    else await rpc.call("updateSnippet", { id: current.id, ...payload });
+    const result = await run(
+      () =>
+        current.id === null
+          ? rpc.call("addSnippet", payload)
+          : rpc.call("updateSnippet", { id: current.id, ...payload }),
+      "Could not save the snippet",
+    );
+    // Failed: the dialog stays open, so nothing typed is lost.
+    if (result === undefined) return;
     onSaved();
     onClose();
     toast.success(current.id === null ? "Snippet saved" : "Snippet updated");
@@ -487,16 +520,27 @@ export function SnippetEditor({
             {form.id === null ? "New snippet" : "Edit snippet"}
           </DialogTitle>
         </DialogHeader>
-        <div className="space-y-3">
+        <div
+          className="space-y-3"
+          onKeyDown={(event) => {
+            // The same save shortcut as the prompt editor, from any field.
+            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              event.preventDefault();
+              void save();
+            }
+          }}
+        >
           <Input
             value={form.title}
             onChange={(event) => update({ title: event.target.value })}
             placeholder="Title"
+            aria-label="Snippet title"
           />
           <Textarea
             value={form.body}
             onChange={(event) => update({ body: event.target.value })}
             placeholder="Body — {{placeholder}} asks for a value, {{env=staging}} pre-fills one"
+            aria-label="Snippet body"
             className="min-h-32"
           />
           {tokens.length > 0 ? (
@@ -518,11 +562,13 @@ export function SnippetEditor({
               value={form.keywords}
               onChange={(event) => update({ keywords: event.target.value })}
               placeholder="Keywords"
+              aria-label="Keywords"
             />
             <Input
               value={form.groupName}
               onChange={(event) => update({ groupName: event.target.value })}
               placeholder="Group (queue a group as a checklist)"
+              aria-label="Group"
             />
           </div>
           {projectId !== null ? (
