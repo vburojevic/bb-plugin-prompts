@@ -432,7 +432,6 @@ lib/ai-service.ts   one generation per thread per turn, cached, announced over r
 lib/model-runner.ts the provider's CLI, or a hidden bb thread when the CLI is not signed in
 lib/cli.ts          bb prompts …
 lib/agent-tools.ts  prompts_* tools
-lib/test-host.ts    a fake bb, enough to drive server.ts in tests
 app.tsx             registrations only
 app/                shared.ts, rows, dialogs, actions, queue-view, composer, manager, quick-replies
 components/ui/      vendored UI; icon.tsx draws bb's own icons
