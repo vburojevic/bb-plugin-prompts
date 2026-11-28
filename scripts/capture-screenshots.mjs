@@ -118,15 +118,6 @@ const SHOTS = [
     },
   },
   {
-    // The queue popover and the pill that opens it.
-    name: "queue",
-    async run(page, mode) {
-      await openThread(page);
-      await openQueue(page);
-      await shoot(page, "queue", mode, await clipAround(page, [POPOVER, COMPOSER]));
-    },
-  },
-  {
     // The snippet library, grouped and searchable, fill-in tokens visible.
     name: "snippets",
     async run(page, mode) {

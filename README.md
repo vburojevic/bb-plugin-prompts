@@ -50,8 +50,11 @@ bb plugin install git:https://github.com/vburojevic/bb-plugin-prompts.git
 > `bb plugin install git:https://github.com/vburojevic/bb-plugin-prompts.git@v0.2.4`
 
 > [!NOTE]
-> Nothing leaves your machine: one SQLite file under the plugin's own data
-> folder, no network calls, no telemetry.
+> Your queue, snippets and history stay on your machine, in one SQLite file
+> under the plugin's own data folder, with no telemetry. The one network call
+> is AI quick replies: after a turn in a thread you have open, the end of that
+> conversation goes to the provider the thread already uses. Set
+> `quickRepliesAi` to `off` and nothing leaves your machine.
 
 ## The queue
 
@@ -416,23 +419,33 @@ server.ts           factory: settings, rpc, events, schedule, tools, mentions, c
 lib/contract.ts     the rpc contract + the DTO types the frontend imports
 lib/store.ts        SQLite: queue, snippets, thread state, fill-in values
 lib/operations.ts   send / stash / push / promote: one copy, three callers
+lib/queued-messages.ts the bridge to bb's own per-thread queue
+lib/history.ts      bb's prompt-history rows, made minable
 lib/suggest.ts      history mining: cluster, template, rank
 lib/mining.ts       the cache and the single background pass in front of it
+lib/template.ts     {{fill-in}} tokens
+lib/time.ts         --at times: +5m, +2h, ISO
 lib/quick-replies.ts quick replies: learn from history, read thread state, build the row
+lib/reply-topics.ts what a chip asks for, which picks its icon
 lib/ai-replies.ts   AI quick replies: the prompt, reading the answer, model choice
 lib/ai-service.ts   one generation per thread per turn, cached, announced over realtime
 lib/model-runner.ts the provider's CLI, or a hidden bb thread when the CLI is not signed in
 lib/cli.ts          bb prompts …
 lib/agent-tools.ts  prompts_* tools
-lib/test-host.ts    a fake bb, enough to drive server.ts in tests
 app.tsx             registrations only
 app/                shared.ts, rows, dialogs, actions, queue-view, composer, manager, quick-replies
-scripts/            capture-screenshots.mjs: drives a real bb for the images above
+components/ui/      vendored UI; icon.tsx draws bb's own icons
+assets/icons/       the nine chip icons bb has no glyph for
+skills/             prompt-queue: what agents read about the queue
+scripts/            capture-screenshots.mjs and mobile-test.mjs: drive a real bb
 ```
 
 `components/ui/` is vendored shadcn source you own. Edit freely, and add more
-with `npx shadcn add @bb/select`. React, the radix portal primitives, and
-`sonner` come from the bb app at runtime and are never bundled.
+with `npx shadcn add @bb/select`. React, the radix portal primitives, `sonner`,
+`clsx`, `tailwind-merge` and `class-variance-authority` come from the bb app at
+runtime and are never bundled, so they are dev dependencies. Icons come from
+bb too: `Icon` wraps bb's `experimental_Icon`, and the few names bb lacks are
+SVGs in `assets/icons/`, declared in `bb.branding.experimental_icons`.
 
 The bb plugin API types come from the
 [`@get-bb/plugin-sdk`](https://www.npmjs.com/package/@get-bb/plugin-sdk) dev
