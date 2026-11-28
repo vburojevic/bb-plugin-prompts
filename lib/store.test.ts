@@ -401,12 +401,12 @@ describe("batched and transactional writes", () => {
   it("reads many fill-in values in one batch, keeping each caller's spelling", () => {
     const { store } = makeStore();
     const values: Record<string, string> = {};
-    for (let index = 0; index < 1_200; index += 1) values[`t${index}`] = `v${index}`;
+    for (let index = 0; index < 50; index += 1) values[`t${index}`] = `v${index}`;
     store.rememberFillValues(values);
     const tokens = [...Object.keys(values), "T7", "missing"];
     const found = store.fillValuesFor(tokens);
-    expect(Object.keys(found)).toHaveLength(1_201);
-    expect(found.t1199).toBe("v1199");
+    expect(Object.keys(found)).toHaveLength(51);
+    expect(found.t49).toBe("v49");
     expect(found.T7).toBe("v7");
     expect(found.missing).toBeUndefined();
     expect(store.fillValuesFor([])).toEqual({});

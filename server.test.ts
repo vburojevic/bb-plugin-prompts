@@ -1035,7 +1035,6 @@ describe("the cli, declared", () => {
     const harness = await setup();
     const ctx = { threadId: "t1", projectId: "prj_1" };
     const added = JSON.parse((await harness.runCli(["add", "--arm", "--at", "+5m", "--json", "later"], ctx)).stdout);
-    expect(added.ok).toBe(true);
     expect(added.prompt).toMatchObject({ autoSend: true, text: "later" });
     expect(added.prompt.sendAt).toBeGreaterThan(Date.now());
     const id = added.prompt.id as string;
@@ -1081,6 +1080,10 @@ describe("settings validation", () => {
       await expect(harness.setSettings({ autoSendDelaySeconds: bad }), bad).rejects.toThrow(/0 to 3600/);
     for (const good of ["0", "3600", " 20 ", "2.5", ""])
       await expect(harness.setSettings({ autoSendDelaySeconds: good }), good).resolves.toBeUndefined();
+    // A long run of spaces is refused at once, not after seconds of backtracking.
+    const started = performance.now();
+    await expect(harness.setSettings({ autoSendDelaySeconds: `${" ".repeat(50_000)}x` })).rejects.toThrow(/0 to 3600/);
+    expect(performance.now() - started).toBeLessThan(250);
   });
 
   it("still loads an idle delay stored before validation existed", async () => {

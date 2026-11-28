@@ -98,7 +98,7 @@ function notQueued(promptId: string): PluginCliError {
 function reply(asJson: boolean, text: string, data: Record<string, unknown>): PluginCliResult {
   return {
     exitCode: 0,
-    stdout: asJson ? JSON.stringify({ ok: true, ...data }, null, 2) : text,
+    stdout: asJson ? JSON.stringify(data, null, 2) : text,
   };
 }
 
@@ -207,8 +207,8 @@ export function createCli(deps: CliDeps): PluginCliRegistration {
     name: "prompts",
     summary: "Prompt queue + snippets: stash prompts, auto-send on idle, reusable templates",
     description:
-      "With no command, lists the queues. Put text that starts with a dash after `--`: " +
-      "bb prompts add -- -v is the verbose flag.",
+      "With no command, lists the queues. Put text that starts with a dash, or holds -h or " +
+      "--help, after `--`: bb prompts add -- -v is the verbose flag.",
     root: list,
     commands: {
       list,
@@ -218,7 +218,7 @@ export function createCli(deps: CliDeps): PluginCliRegistration {
         positionals: [
           {
             name: "text",
-            description: "The prompt; put text that starts with a dash after --",
+            description: "The prompt; put text that starts with a dash or holds -h/--help after --",
             required: true,
             variadic: true,
           },

@@ -106,11 +106,12 @@ function linesSchema(check: (line: string) => string | null, maxLines: number) {
   });
 }
 
+// Trimmed before the pattern: `\s*` on both sides of an optional number
+// backtracks quadratically on a long run of spaces.
 const idleDelaySchema = z
   .string()
-  .regex(/^\s*(\d+(\.\d+)?)?\s*$/, "Enter a number of seconds from 0 to 3600.")
   .refine(
-    (value) => Number(value) <= MAX_IDLE_DELAY_SECONDS,
+    (value) => /^(\d+(\.\d+)?)?$/.test(value.trim()) && Number(value) <= MAX_IDLE_DELAY_SECONDS,
     "Enter a number of seconds from 0 to 3600.",
   );
 

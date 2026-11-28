@@ -247,13 +247,8 @@ export function createArchivedHistoryCache() {
     clear(): void {
       entries.clear();
     },
-    get size(): number {
-      return entries.size;
-    },
   };
 }
-
-export type ArchivedHistoryCache = ReturnType<typeof createArchivedHistoryCache>;
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

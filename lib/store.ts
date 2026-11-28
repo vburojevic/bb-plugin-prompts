@@ -123,8 +123,6 @@ export const MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_reply_feedback_recent ON quick_reply_feedback (project_id, updated_at)`,
 ];
 
-/** Bound parameters per `IN (...)` read, well under SQLite's variable limit. */
-const IN_CHUNK = 500;
 
 export type Scope = "thread" | "project" | "global";
 export type UsedVia =
@@ -869,18 +867,17 @@ export function createStore(db: Db, now: () => number = Date.now) {
   }
 
   function fillValuesFor(tokens: string[]): Record<string, string> {
+    // One read for every token. The RPC caps a request at 50 tokens, well
+    // under SQLite's bound-parameter limit.
     const keys = [...new Set(tokens.map((token) => token.toLowerCase()))];
-    const found = new Map<string, string>();
-    for (let start = 0; start < keys.length; start += IN_CHUNK) {
-      const chunk = keys.slice(start, start + IN_CHUNK);
-      const rows = db
-        .prepare(
-          `SELECT token, value FROM fill_values
-           WHERE token IN (${chunk.map(() => "?").join(", ")})`,
-        )
-        .all(...chunk) as { token: string; value: string }[];
-      for (const row of rows) found.set(row.token, row.value);
-    }
+    if (keys.length === 0) return {};
+    const rows = db
+      .prepare(
+        `SELECT token, value FROM fill_values
+         WHERE token IN (${keys.map(() => "?").join(", ")})`,
+      )
+      .all(...keys) as { token: string; value: string }[];
+    const found = new Map(rows.map((row) => [row.token, row.value]));
     const out: Record<string, string> = {};
     for (const token of tokens) {
       const value = found.get(token.toLowerCase());
