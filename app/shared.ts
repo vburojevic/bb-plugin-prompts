@@ -339,8 +339,6 @@ export function useQueue(scope: QueueScope, enabled = true) {
   const { threadId, projectId } = scope;
   const key = queueKey(scope);
   const readerId = useId();
-  const entry = queueEntry(key);
-  entry.rpc ??= rpc;
 
   const subscribe = useCallback(
     (listener: () => void) => {
@@ -365,7 +363,8 @@ export function useQueue(scope: QueueScope, enabled = true) {
     const current = queueEntry(key);
     current.rpc = rpc;
     current.readers.push(readerId);
-    if (!current.live) {
+    // A failed last read is not an answer worth reusing: read again.
+    if (!current.live || current.snapshot.state === "error") {
       current.live = true;
       readQueue(current, { threadId, projectId });
     }

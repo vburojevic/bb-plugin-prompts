@@ -526,7 +526,8 @@ export function SnippetEditor({
             // The same save shortcut as the prompt editor, from any field.
             if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
               event.preventDefault();
-              void save();
+              // A held key repeats: one save, not one snippet per repeat.
+              if (!event.repeat) void save();
             }
           }}
         >
