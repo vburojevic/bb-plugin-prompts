@@ -29,6 +29,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { COARSE_POINTER_ICON_SIZE_SHRINK_CLASS } from "@/components/ui/coarse-pointer-sizing";
+import { usePointerCoarse } from "@/components/ui/hooks/use-pointer-coarse";
 import { cn } from "@/lib/utils";
 
 /**
@@ -90,6 +91,7 @@ export const ComposerPill = forwardRef<
   ref,
 ) {
   const styles = PILL_TONE[tone];
+  const isCoarse = usePointerCoarse();
   return (
     <button
       ref={ref}
@@ -98,15 +100,20 @@ export const ComposerPill = forwardRef<
       // the composer row's clamping can never clip it.
       //
       // 28px is a mouse target. On a touch composer it is the smallest control
-      // in the row — bb's own prompt-actions button is 40px tall there — and an
-      // icon-only pill would be a 28x28 tap target, under both the iOS (44pt)
-      // and Android (48dp) minimums. Grow to 40px on a coarse pointer, matching
-      // the host's own controls; the fine-pointer size is untouched.
+      // in the row: bb's own prompt-actions button is 32px on tablets and 40px
+      // on narrow phones. Omit h-7 on coarse pointers (host utility CSS defines
+      // .h-7 without a bare pointer-coarse:h-8 override) so tablets match 32px
+      // and narrow phones match 40px, while fine-pointer desktop stays 28px.
       className={cn(
-        "flex h-7 shrink-0 items-center justify-center gap-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 max-md:pointer-coarse:h-10",
+        "flex shrink-0 items-center justify-center gap-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
+        isCoarse ? "h-8 max-md:pointer-coarse:h-10" : "h-7",
         count > 0
-          ? "pl-1.5 pr-1 max-md:pointer-coarse:pl-2.5 max-md:pointer-coarse:pr-2"
-          : "w-7 max-md:pointer-coarse:w-10",
+          ? isCoarse
+            ? "pl-2 pr-1.5 max-md:pointer-coarse:pl-2.5 max-md:pointer-coarse:pr-2"
+            : "pl-1.5 pr-1"
+          : isCoarse
+            ? "w-8 max-md:pointer-coarse:w-10"
+            : "w-7",
         styles.pill,
         tone === "muted" || tone === "neutral" ? "hover:bg-state-hover" : null,
         open && "bg-state-hover",
