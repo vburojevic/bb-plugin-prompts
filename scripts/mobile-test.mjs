@@ -135,15 +135,14 @@ async function run(target) {
     const wantKind = target.expectCompact ? "drawer" : "popover";
     rec(target.name, "T4 overlay-kind", kind === wantKind, `got ${kind}, want ${wantKind}`);
 
-    // T5 — queue content renders, all four scope tabs with numeric counts.
-    // Counts are read, not hardcoded: T7 below adds a row, so a literal would
-    // drift between devices and report a plugin bug that is really a test bug.
+    // T5 — queue content renders all four scope tabs. Empty tabs omit "0",
+    // so numeric counts are optional and T7's new row never drifts the check.
     const text = await page.evaluate(() => {
       const el = document.querySelector("[data-vaul-drawer], [vaul-drawer], [data-radix-popper-content-wrapper]");
       return el ? el.innerText.replace(/\s+/g, " ").slice(0, 300) : "";
     });
-    const hasTabs = /Thread\s*\d+/.test(text) && /Project\s*\d+/.test(text)
-      && /Global\s*\d+/.test(text) && /Used/.test(text);
+    const hasTabs = /\bThread(?:\s+\d+)?\b/.test(text) && /\bProject(?:\s+\d+)?\b/.test(text)
+      && /\bGlobal(?:\s+\d+)?\b/.test(text) && /\bUsed\b/.test(text);
     rec(target.name, "T5 queue-contents", hasTabs, text.slice(0, 110));
 
     // T6 — overlay fits the viewport (no clipping past the fold)
@@ -257,6 +256,32 @@ async function run(target) {
     rec(target.name, "T13 header-not-clipped", clip ? !clip.clipped : true,
       clip ? `"${clip.text}" right=${clip.right} vw=${clip.vw}` : "status text absent");
     await page.screenshot({ path: `/tmp/mob-${target.name.replace(/\W+/g, "")}-nav.png` });
+
+    // T14 — manager Snippets header keeps "New snippet" inside the viewport
+    await page.getByRole("radio", { name: "Show the snippet library" }).click();
+    await page.waitForTimeout(800);
+    const newSnippetClip = await page.evaluate(() => {
+      const btn = [...document.querySelectorAll("button")]
+        .find((n) => /New snippet/i.test(n.textContent || ""));
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return {
+        left: Math.round(r.left),
+        right: Math.round(r.right),
+        vw: innerWidth,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        clipped: r.right > innerWidth - 1 || r.left < 0,
+      };
+    });
+    rec(
+      target.name,
+      "T14 manager-new-snippet-fits",
+      Boolean(newSnippetClip && !newSnippetClip.clipped && newSnippetClip.overflow <= 1),
+      newSnippetClip
+        ? `left=${newSnippetClip.left} right=${newSnippetClip.right} vw=${newSnippetClip.vw} overflow=${newSnippetClip.overflow}px`
+        : "New snippet button missing",
+    );
+    await page.screenshot({ path: `/tmp/mob-${target.name.replace(/\W+/g, "")}-snippets.png` });
 
     // T12 — clean console
     rec(target.name, "T12 no-console-errors", errors.length === 0, errors.slice(0, 2).join(" | ") || "none");

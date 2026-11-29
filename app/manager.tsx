@@ -761,18 +761,18 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
         {/* The two views mirror the composer's two buttons, so the same split
             holds wherever the user meets this plugin. */}
         <div className="sticky top-0 z-10 border-b border-border bg-background/90 backdrop-blur">
-          <div className="mx-auto flex w-full max-w-3xl items-center gap-3 px-4 py-2.5 md:px-5">
+          <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center justify-between gap-2 px-4 py-2.5 md:px-5">
             <ToggleGroup
               type="single"
               value={view}
               onValueChange={(next) => next && setView(next as ManagerView)}
               variant="outline"
               size="sm"
-              className="gap-0"
+              className="shrink-0 gap-0"
             >
               <ToggleGroupItem
                 value="queue"
-                className="gap-1.5 rounded-r-none px-3 text-xs"
+                className="gap-1.5 rounded-r-none px-2.5 text-xs sm:px-3"
                 aria-label="Show the prompt queue"
               >
                 <Icon name="Layers" className="size-3.5" aria-hidden />
@@ -785,7 +785,7 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
               </ToggleGroupItem>
               <ToggleGroupItem
                 value="snippets"
-                className="-ml-px gap-1.5 rounded-l-none px-3 text-xs"
+                className="-ml-px gap-1.5 rounded-l-none px-2.5 text-xs sm:px-3"
                 aria-label="Show the snippet library"
               >
                 <Icon name="Explore" className="size-3.5" aria-hidden />
@@ -798,8 +798,6 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
               </ToggleGroupItem>
             </ToggleGroup>
 
-            <div className="min-w-0 flex-1" />
-
             {view === "queue" && stats.armed > 0 ? (
               <span className="flex shrink-0 items-center gap-1.5 text-xs text-primary">
                 <Icon name="TimeSchedule" className="size-3.5" aria-hidden />
@@ -808,7 +806,7 @@ export function ManagerPanel({ subPath }: { subPath?: string }) {
               </span>
             ) : null}
             {view === "snippets" ? (
-              <Button size="sm" className="h-7 px-2.5 text-xs" onClick={newSnippet}>
+              <Button size="sm" className="h-7 shrink-0 gap-1.5 px-2.5 text-xs" onClick={newSnippet}>
                 <Icon name="Plus" className="size-3.5" aria-hidden />
                 New snippet
               </Button>
