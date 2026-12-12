@@ -83,7 +83,7 @@ function render(options: {
         ...options.settings,
       },
       composer: {
-        scope: { kind: "thread", threadId: THREAD },
+        scope: { kind: "thread", threadId: THREAD, projectId: PROJECT, environmentId: null },
         text: options.text ?? "",
         isRunning: options.isRunning ?? false,
       },

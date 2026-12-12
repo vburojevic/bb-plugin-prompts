@@ -19,7 +19,7 @@ function renderComposer(component: () => React.ReactNode, options: { tabVisible?
     { component },
     {},
     {
-      composer: { scope: { kind: "thread", threadId: THREAD }, text: "", isRunning: false },
+      composer: { scope: { kind: "thread", threadId: THREAD, projectId: PROJECT, environmentId: null }, text: "", isRunning: false },
       context: { projectId: PROJECT } as never,
       tabVisible: options.tabVisible,
       rpc: {
