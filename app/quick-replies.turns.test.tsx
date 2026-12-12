@@ -54,7 +54,7 @@ function render(answer: () => Promise<unknown>) {
         quickRepliesAfterDone: "",
         quickRepliesAnyTime: "Progress | progress?",
       },
-      composer: { scope: { kind: "thread", threadId: "thr_demo" }, text: "", isRunning: false },
+      composer: { scope: { kind: "thread", threadId: "thr_demo", projectId: "proj_demo", environmentId: null }, text: "", isRunning: false },
       sidebarThreads: {
         status: "ready",
         threads: [{ id: "thr_demo", projectId: "proj_demo", status: "idle", hasPendingInteraction: false } as never],

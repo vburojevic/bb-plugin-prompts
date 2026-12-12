@@ -66,7 +66,7 @@ async function setup(options: SetupOptions = {}) {
           return { id: "msg" };
         },
         get: async ({ threadId }) => threadOf(threadId),
-        list: async ({ limit } = {}) => [...threads.values()].slice(0, limit ?? 100),
+        list: async ({ limit }) => [...threads.values()].slice(0, limit),
         promptHistory: async ({ threadId }) => promptHistory.get(`thread:${threadId}`) ?? [],
         queuedMessages: {
           list: async ({ threadId }) => {
@@ -884,7 +884,7 @@ describe("the agent's view", () => {
     const harness = await setup();
     await harness.callRpc("addSnippet", { title: "Review", body: "Review the diff" });
     const provider = harness.mention("snippet");
-    const found = (await provider.search({ query: "rev", projectId: "prj_1", threadId: "t1", trigger: "@" })) as {
+    const found = (await provider.search({ query: "rev", projectId: "prj_1", threadId: "t1", trigger: "@", experimental_signal: new AbortController().signal })) as {
       id: string;
       title: string;
     }[];
