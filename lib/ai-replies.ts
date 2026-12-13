@@ -233,8 +233,9 @@ export function buildSuggestPrompt(input: SuggestPromptInput): string {
 }
 
 /**
- * The shape the prompt asks for, as a JSON Schema the CLIs enforce
- * (`--json-schema`, `--output-schema`). Every property is required and
+ * The shape the prompt asks for, as a JSON Schema the Codex and Antigravity
+ * CLIs enforce (`--output-schema`, `--json-schema`; Claude Code answers in
+ * text, see model-runner.ts). Every property is required and
  * nothing else is allowed, which Codex's strict mode needs; the optional ones
  * take null. The parser below still checks every field, so a CLI that ignores
  * the schema costs nothing.
