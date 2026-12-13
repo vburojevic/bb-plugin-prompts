@@ -12,7 +12,7 @@ import { useBbNavigate, useComposer } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import { run } from "./actions";
 import { describeQueue, type PillTone } from "./queue-state";
-import { QueueView } from "./queue-view";
+import { QueueView } from "./lazy";
 import {
   previewText,
   useComposerProjectId,
