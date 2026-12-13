@@ -258,8 +258,7 @@ function wordsMatch(a: string, b: string): boolean {
   if (Math.abs(a.length - b.length) > 3) return false;
   const longest = Math.max(a.length, b.length);
   // The most edits that still pass, so the distance can stop counting past it.
-  let max = Math.floor(longest * (1 - WORD_MATCH_THRESHOLD));
-  while (max >= 0 && 1 - max / longest < WORD_MATCH_THRESHOLD) max -= 1;
+  const max = Math.floor(longest * (1 - WORD_MATCH_THRESHOLD));
   return 1 - editDistance(a, b, max) / longest >= WORD_MATCH_THRESHOLD;
 }
 
