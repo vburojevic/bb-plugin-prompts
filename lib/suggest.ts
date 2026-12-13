@@ -135,49 +135,113 @@ export function stripFiller(text: string): string {
 }
 
 /**
- * Trigram sets already built during one mining or filter pass. Each pass owns
- * its cache and drops it when it returns, so the sets are garbage the moment
- * the pass is done; a module-level cache kept up to 20,000 of them alive in
- * the server for as long as the plugin ran.
+ * Trigram sets already built during one mining or filter pass, and the ids
+ * their trigrams and words are numbered with. Each pass owns its cache and
+ * drops it when it returns, so the sets are garbage the moment the pass is
+ * done; a module-level cache kept up to 20,000 of them alive in the server for
+ * as long as the plugin ran.
+ *
+ * A set is its distinct ids, sorted: the clusterer compares every pair in a
+ * window, and counting shared members of two sorted integer arrays is a merge,
+ * where a Set of strings paid a hash lookup per member. Prompts are only ever
+ * compared within one cache, because ids mean nothing across caches.
  */
-export type TrigramCache = Map<string, Set<string>>;
+export class TrigramCache extends Map<string, Int32Array> {
+  /**
+   * Ids for this pass's trigrams and words. One table serves both: word ids
+   * are only compared with word ids, trigram ids with trigram ids.
+   */
+  readonly ids = new Map<string, number>();
 
-export function createTrigramCache(): TrigramCache {
-  return new Map();
+  /** The distinct ids of `values`, ascending. */
+  idsOf(values: Iterable<string>): Int32Array {
+    const seen = new Set<number>();
+    for (const value of values) {
+      let id = this.ids.get(value);
+      if (id === undefined) {
+        id = this.ids.size;
+        this.ids.set(value, id);
+      }
+      seen.add(id);
+    }
+    return Int32Array.from(seen).sort();
+  }
 }
 
-function trigrams(value: string, cache?: TrigramCache): Set<string> {
-  const cached = cache?.get(value);
+export function createTrigramCache(): TrigramCache {
+  return new TrigramCache();
+}
+
+function trigrams(value: string, cache: TrigramCache): Int32Array {
+  const cached = cache.get(value);
   if (cached) return cached;
   const padded = `  ${value} `;
-  const out = new Set<string>();
-  for (let i = 0; i < padded.length - 2; i += 1) out.add(padded.slice(i, i + 3));
-  cache?.set(value, out);
+  const grams: string[] = [];
+  for (let i = 0; i < padded.length - 2; i += 1) grams.push(padded.slice(i, i + 3));
+  const out = cache.idsOf(grams);
+  cache.set(value, out);
   return out;
 }
 
-function dice(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
+/** How many ids two ascending, distinct id arrays share. */
+function sharedCount(a: Int32Array, b: Int32Array): number {
+  let i = 0;
+  let j = 0;
   let shared = 0;
-  for (const value of a) if (b.has(value)) shared += 1;
-  return (2 * shared) / (a.size + b.size);
+  while (i < a.length && j < b.length) {
+    const x = a[i]!;
+    const y = b[j]!;
+    if (x === y) {
+      shared += 1;
+      i += 1;
+      j += 1;
+    } else if (x < y) i += 1;
+    else j += 1;
+  }
+  return shared;
 }
 
-/** Edit distance, capped: words this different are not typos of each other. */
-function editDistance(a: string, b: string): number {
-  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
-  for (let i = 1; i <= a.length; i += 1) {
-    const current = [i];
-    for (let j = 1; j <= b.length; j += 1) {
-      current[j] = Math.min(
-        previous[j] + 1,
-        current[j - 1] + 1,
-        previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
-      );
-    }
-    previous = current;
+function dice(a: Int32Array, b: Int32Array): number {
+  if (a.length === 0 || b.length === 0) return 0;
+  return (2 * sharedCount(a, b)) / (a.length + b.length);
+}
+
+/** Two rows of the edit-distance table, reused: words are short, and this runs per word pair. */
+let rowA = new Int32Array(64);
+let rowB = new Int32Array(64);
+
+/**
+ * Edit distance, capped: the exact distance when it is at most `max`, and
+ * `max + 1` once every cell of a row is past `max`, since a distance can only
+ * grow from there. Words this different are not typos of each other.
+ */
+function editDistance(a: string, b: string, max = Infinity): number {
+  if (rowA.length <= b.length) {
+    rowA = new Int32Array(b.length + 1);
+    rowB = new Int32Array(b.length + 1);
   }
-  return previous[b.length];
+  let previous = rowA;
+  let current = rowB;
+  for (let j = 0; j <= b.length; j += 1) previous[j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    current[0] = i;
+    let rowMin = i;
+    const char = a.charCodeAt(i - 1);
+    for (let j = 1; j <= b.length; j += 1) {
+      const cell = Math.min(
+        previous[j]! + 1,
+        current[j - 1]! + 1,
+        previous[j - 1]! + (char === b.charCodeAt(j - 1) ? 0 : 1),
+      );
+      current[j] = cell;
+      if (cell < rowMin) rowMin = cell;
+    }
+    if (rowMin > max) return max + 1;
+    const swap = previous;
+    previous = current;
+    current = swap;
+  }
+  return previous[b.length]!;
 }
 
 /**
@@ -193,7 +257,9 @@ function wordsMatch(a: string, b: string): boolean {
   if (a.length < 4 || b.length < 4) return false;
   if (Math.abs(a.length - b.length) > 3) return false;
   const longest = Math.max(a.length, b.length);
-  return 1 - editDistance(a, b) / longest >= WORD_MATCH_THRESHOLD;
+  // The most edits that still pass, so the distance can stop counting past it.
+  const max = Math.floor(longest * (1 - WORD_MATCH_THRESHOLD));
+  return 1 - editDistance(a, b, max) / longest >= WORD_MATCH_THRESHOLD;
 }
 
 /**
@@ -205,15 +271,18 @@ export interface Prepared {
   normalized: string;
   words: string[];
   wordSet: Set<string>;
+  /** `words` as ids from the pass's cache, for the exact-word overlap. */
+  wordIds: Int32Array;
   /** Words bucketed by first two chars — typos rarely change the head. */
   heads: Map<string, string[]>;
-  tri: Set<string>;
+  tri: Int32Array;
 }
 
 /** Long prompts have plenty of exact words; fuzzy matching them is wasted work. */
 const FUZZY_WORD_CAP = 80;
 
-export function prepare(normalized: string, cache?: TrigramCache): Prepared {
+/** Prompts prepared with one cache compare with each other; never mix caches. */
+export function prepare(normalized: string, cache: TrigramCache): Prepared {
   const words = [...new Set(normalized.split(" ").filter(Boolean))];
   const heads = new Map<string, string[]>();
   for (const word of words) {
@@ -222,12 +291,18 @@ export function prepare(normalized: string, cache?: TrigramCache): Prepared {
     if (bucket) bucket.push(word);
     else heads.set(head, [word]);
   }
-  return { normalized, words, wordSet: new Set(words), heads, tri: trigrams(normalized, cache) };
+  return {
+    normalized,
+    words,
+    wordSet: new Set(words),
+    wordIds: cache.idsOf(words),
+    heads,
+    tri: trigrams(normalized, cache),
+  };
 }
 
 function exactJaccard(a: Prepared, b: Prepared): number {
-  let shared = 0;
-  for (const word of a.words) if (b.wordSet.has(word)) shared += 1;
+  const shared = sharedCount(a.wordIds, b.wordIds);
   return shared / (a.words.length + b.words.length - shared);
 }
 
@@ -291,7 +366,8 @@ export function similarityOf(a: Prepared, b: Prepared, threshold = CLUSTER_THRES
 
 /** Convenience wrapper for callers holding raw normalized strings. */
 export function similarity(a: string, b: string): number {
-  return similarityOf(prepare(a), prepare(b));
+  const cache = createTrigramCache();
+  return similarityOf(prepare(a, cache), prepare(b, cache));
 }
 
 /** FNV-1a — stable across processes, unlike a hashed object identity. */
@@ -426,14 +502,19 @@ export function rankVariants(
   variants: { text: string; count: number }[],
   frequency: Map<string, number>,
 ): string[] {
+  // Scored once per variant: the sort calls its comparator O(n log n) times.
+  const scores = new Map<string, number>();
   function spelling(text: string): number {
+    const known = scores.get(text);
+    if (known !== undefined) return known;
     const words = [...new Set(normalize(text).split(" "))].filter(Boolean);
-    if (words.length === 0) return 0;
-    const total = words.reduce(
-      (sum, word) => sum + Math.log1p(frequency.get(word) ?? 0),
-      0,
-    );
-    return total / words.length;
+    const score =
+      words.length === 0
+        ? 0
+        : words.reduce((sum, word) => sum + Math.log1p(frequency.get(word) ?? 0), 0) /
+          words.length;
+    scores.set(text, score);
+    return score;
   }
   return [...variants]
     .sort(

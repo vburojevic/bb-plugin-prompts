@@ -100,7 +100,7 @@ function setup(
 const signal = () => new AbortController().signal;
 
 describe("cliInvocation", () => {
-  it("runs Claude Code headless with no tools, no saved session, JSON in the reply schema", () => {
+  it("runs Claude Code headless with no tools and no saved session, answering in text with no schema tool", () => {
     const call = cliInvocation(
       { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "medium", prompt: "hi" },
       files,
@@ -122,8 +122,6 @@ describe("cliInvocation", () => {
       "--disable-slash-commands",
       "--output-format",
       "json",
-      "--json-schema",
-      JSON.stringify(REPLY_SCHEMA),
     ]);
   });
 

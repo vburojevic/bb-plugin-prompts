@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { createStore, MIGRATIONS, type Db } from "./store";
+import { createStore, MIGRATIONS, withStatementCache, type Db } from "./store";
 
 function makeStore(nowRef?: { value: number }) {
   const db = new Database(":memory:");
@@ -522,5 +522,37 @@ describe("query plans", () => {
     const indexes = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'prompts'`).all() as { name: string }[]).map((row) => row.name);
     expect(indexes).not.toContain("idx_prompts_scope");
     expect(indexes).toContain("idx_prompts_thread_order");
+  });
+});
+
+describe("withStatementCache", () => {
+  it("prepares each statement once and reuses it", () => {
+    const db = new Database(":memory:");
+    let prepared = 0;
+    const counting: Db = {
+      prepare: (sql) => {
+        prepared += 1;
+        return db.prepare(sql);
+      },
+      transaction: (fn) => db.transaction(fn),
+    };
+    const cached = withStatementCache(counting);
+    cached.prepare("CREATE TABLE t (n INTEGER)").run();
+    for (let n = 0; n < 5; n += 1) cached.prepare("INSERT INTO t (n) VALUES (?)").run(n);
+    expect(cached.prepare("SELECT COUNT(*) AS c FROM t").get()).toEqual({ c: 5 });
+    expect(cached.prepare("SELECT COUNT(*) AS c FROM t").get()).toEqual({ c: 5 });
+    expect(prepared).toBe(3);
+  });
+
+  it("runs a transaction through the handle it wraps", () => {
+    const db = new Database(":memory:");
+    const cached = withStatementCache(db as unknown as Db);
+    cached.prepare("CREATE TABLE t (n INTEGER)").run();
+    const insertTwo = cached.transaction(() => {
+      cached.prepare("INSERT INTO t (n) VALUES (?)").run(1);
+      cached.prepare("INSERT INTO t (n) VALUES (?)").run(2);
+    });
+    insertTwo();
+    expect(cached.prepare("SELECT SUM(n) AS s FROM t").get()).toEqual({ s: 3 });
   });
 });

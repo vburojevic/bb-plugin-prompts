@@ -11,42 +11,18 @@
 // - Nav panel: the manager, with every queue and the snippet library.
 //
 // Queue prompts consume on inject (undo restores); snippets never consume.
-import {
-  definePluginApp,
-  experimental_useTabVisible,
-  useBbContext,
-} from "@get-bb/plugin-sdk/app";
+// The tab, the manager and the popovers' view load lazily (app/lazy.tsx).
+import { definePluginApp } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import { ArmedBanner, QueueButton, SnippetsButton } from "./app/composer";
+import { ManagerPanel, QueuePanel } from "./app/lazy";
 import { QUICK_REPLY_SHORTCUTS, QuickReplies, runQuickReply } from "./app/quick-replies";
-import { ManagerPanel } from "./app/manager";
-import { QueueView } from "./app/queue-view";
 import {
   callRpcDirect,
   composerProjectIdFromScope,
   composerThreadIdFromScope,
   previewText,
 } from "./app/shared";
-
-/**
- * The side-panel tab: the same view, minus the composer it would insert into.
- * bb keeps the tab mounted while the panel is closed or another tab shows, so
- * it stops reading then, and catches up when it is shown again. Staying
- * mounted keeps a half-written prompt and the chosen tab.
- */
-function QueuePanel({ threadId }: { threadId: string }) {
-  const { projectId } = useBbContext();
-  const visible = experimental_useTabVisible();
-  return (
-    <QueueView
-      threadId={threadId}
-      projectId={projectId}
-      onInsertText={null}
-      listClassName="max-h-none"
-      active={visible}
-    />
-  );
-}
 
 export default definePluginApp((app) => {
   // Quick replies first among this plugin's banners (bb stacks a plugin's

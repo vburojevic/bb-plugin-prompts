@@ -277,7 +277,30 @@ const SNIPPET_SELECT = `SELECT s.*, g.name AS group_name FROM snippets s
 
 export const SNIPPET_LIST_LIMIT = 200;
 
-export function createStore(db: Db, now: () => number = Date.now) {
+/**
+ * The handle with each statement prepared once. bb hands a plugin a plain
+ * better-sqlite3 handle, so every `prepare` parsed and planned its SQL again,
+ * on the server's shared event loop, in every handler call. The SQL here is a
+ * bounded set of shapes (values always go in as parameters, and the longest
+ * IN list is capped by the contract), so the cache stays small.
+ */
+export function withStatementCache(db: Db): Db {
+  const statements = new Map<string, ReturnType<Db["prepare"]>>();
+  return {
+    prepare(sql) {
+      let statement = statements.get(sql);
+      if (statement === undefined) {
+        statement = db.prepare(sql);
+        statements.set(sql, statement);
+      }
+      return statement;
+    },
+    transaction: (fn) => db.transaction(fn),
+  };
+}
+
+export function createStore(rawDb: Db, now: () => number = Date.now) {
+  const db = withStatementCache(rawDb);
   function nextPosition(ref: ScopeRef): number {
     const where = scopeWhere(ref);
     const row = db

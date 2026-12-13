@@ -14,7 +14,7 @@
 //
 // Nothing sends without a tap or its shortcut. With a draft in the composer a
 // chip joins the draft instead, so a half-written prompt is never sent.
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   experimental_useSidebarThreads,
   useComposer,
@@ -397,21 +397,46 @@ const HOVER_CLOSE_MS = 160;
 // ---------------------------------------------------------------------------
 // The row.
 
+/** What the row needs to know about its thread, as values a memo can compare. */
+interface RowThread {
+  threadId: string | null;
+  status: string | null;
+  projectId: string | null;
+  hasPendingInteraction: boolean;
+}
+
+/**
+ * The sidebar list is the only place bb reports a pending interaction, and it
+ * hands out a new array whenever any thread changes: every other agent's
+ * streamed step. This shell takes the few values the row uses from it, so the
+ * row itself renders only when its own thread changed.
+ */
 export function QuickReplies() {
+  const threadId = useComposerThreadId();
+  const { threads } = experimental_useSidebarThreads();
+  const thread = threadId === null ? null : (threads.find((row) => row.id === threadId) ?? null);
+  return (
+    <QuickRepliesRow
+      threadId={threadId}
+      status={thread?.status ?? null}
+      projectId={thread?.projectId ?? null}
+      hasPendingInteraction={thread?.hasPendingInteraction ?? false}
+    />
+  );
+}
+
+const QuickRepliesRow = memo(function QuickRepliesRow({
+  threadId,
+  status,
+  projectId,
+  hasPendingInteraction,
+}: RowThread) {
   const composer = useComposer();
   const sdk = useSdk();
   const rpc = useRpc<typeof rpcContract>();
-  const threadId = useComposerThreadId();
   const settings = useSettings();
   const isLoading = settings.isLoading;
   const values: Record<string, unknown> = settings.values ?? {};
-  const { threads } = experimental_useSidebarThreads();
-  const thread = useMemo(
-    () => (threadId === null ? null : threads.find((row) => row.id === threadId) ?? null),
-    [threads, threadId],
-  );
-  const status = thread?.status ?? null;
-  const projectId = thread?.projectId ?? null;
 
   const enabled = !isLoading && values.quickReplies !== false && threadId !== null;
   const aiOn = values.quickRepliesAi !== "off";
@@ -433,7 +458,7 @@ export function QuickReplies() {
   const state = quickReplyState({
     status,
     isRunning: composer.isRunning,
-    hasPendingInteraction: thread?.hasPendingInteraction ?? false,
+    hasPendingInteraction,
     outcome,
   });
   const pool = useQuickReplyPool(enabled, projectId);
@@ -985,7 +1010,7 @@ export function QuickReplies() {
       </Popover>
     </div>
   );
-}
+});
 
 // ---------------------------------------------------------------------------
 // A chip's details: what it sends, why, and what to do with it.

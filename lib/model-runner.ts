@@ -3,9 +3,13 @@
 // The fast path is the provider's own CLI, run headless with no tools and no
 // saved session: `claude -p` for Claude Code, `codex exec` for Codex, `agy -p`
 // for Antigravity. Each is asked for JSON in the reply schema and answers in
-// an envelope this module reads back. The binary runs directly, never through
-// a shell: a login shell is started once per plugin load to learn the user's
-// PATH, and the binaries found on it are reused.
+// an envelope this module reads back. Claude Code gets no `--json-schema`:
+// Haiku wrote the JSON the prompt asks for as text, then again as the schema
+// tool's call, and again whenever that call failed to parse, so the schema
+// tripled the wait for one answer. The parser reads the text answer instead.
+// The binary runs directly, never through a shell: a login shell is started
+// once per plugin load to learn the user's PATH, and the binaries found on it
+// are reused.
 //
 // A CLI only works where it is logged in. bb's Account Pooler, for one, routes
 // bb threads and not a CLI the plugin starts, so a CLI that fails falls back
@@ -203,8 +207,6 @@ export function cliInvocation(
         "--disable-slash-commands",
         "--output-format",
         "json",
-        "--json-schema",
-        SCHEMA_TEXT,
       ],
       input: prompt,
     };
@@ -328,9 +330,9 @@ function parseCliAnswer(
 }
 
 /**
- * What a CLI answered. Claude and Antigravity print a JSON envelope with the
- * schema-checked answer in `structured_output`; Codex writes its last message
- * to a file. Output that is not an envelope is taken as plain text, which the
+ * What a CLI answered. Claude prints a JSON envelope with its text answer
+ * in `result`; Antigravity's envelope holds the schema-checked answer in
+ * `structured_output`; Codex writes its last message to a file. Output that is not an envelope is taken as plain text, which the
  * reply parser can still read.
  */
 export function readCliAnswer(
